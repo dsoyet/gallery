@@ -1190,7 +1190,8 @@ public class Gallery extends Activity implements GLSurfaceView.Renderer {
                 uv = .5 + vec2(atan(ray.x / ray.z), atan(ray.y / length(ray.xz))) / 3.14159265;
                 uv.x = min(.499, uv.x * .5);
             }
-            color = video ? texture(movie, (xf * vec4(uv, 0, 1)).xy) : texture(still, uv);
+            // Projection and cached rows start at the top. SurfaceTexture expects GL coordinates.
+            color = video ? texture(movie, (xf * vec4(uv.x, 1. - uv.y, 0, 1)).xy) : texture(still, uv);
             }
             """));
         glLinkProgram(program);glUseProgram(program);
