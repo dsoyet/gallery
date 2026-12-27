@@ -2,7 +2,7 @@
 mod bench;
 mod gpu;
 mod media;
-mod player;
+use gallery::{Player, Projection, Start, State};
 use gpu::{Gpu, Tile};
 use media::{Event, Key, Picture};
 use std::{
@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         closing: false,
         files: Default::default(),
         shown: None,
-        cycles: player::option("PLAY_CYCLES").max(1),
+        cycles: option("PLAY_CYCLES").max(1),
         n,
         frames,
         gpu: None,
@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct App {
     dir: std::path::PathBuf,
     proxy: winit::event_loop::EventLoopProxy<Event>,
-    player: Option<player::Player>,
+    player: Option<Player>,
     closing: bool,
     files: Arc<Vec<std::path::PathBuf>>,
     shown: Option<Key>,
@@ -153,11 +153,58 @@ fn keep((i, frame): Key, size: usize, page: usize, preview_page: usize) -> bool 
     let owner = i / size;
     owner.abs_diff(page) <= 1 && (frame == 0 || owner == preview_page)
 }
+fn option(name: &str) -> i32 {
+    if cfg!(feature = "bench") {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default()
+    } else {
+        0
+    }
+}
 impl App {
+    fn space(&mut self) {
+        if let Some(p) = &self.player {
+            p.set_paused(p.state() != State::Paused);
+            return;
+        }
+        let Some(key) = self.shown else { return };
+        let Some(t) = self.cache.get(&key) else {
+            return;
+        };
+        let g = self.gpu.as_ref().unwrap();
+        let proxy = self.proxy.clone();
+        let start = Start::Frame {
+            pts: t.pts,
+            audio_origin_us: (t.audio_origin != i64::MIN).then_some(t.audio_origin),
+        };
+        match Player::open(
+            &self.files[key.0],
+            start,
+            Projection::Auto,
+            &g.device,
+            &g.queue,
+            g.surface.clone(),
+            move |state| {
+                if let State::Failed(code) = state {
+                    eprintln!("Playback failed ({code})");
+                }
+                let _ = proxy.send_event(Event::Stopped);
+            },
+        ) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.tick = key.1;
+                self.next = None;
+            }
+            Err(e) => eprintln!("Playback failed ({e})"),
+        }
+    }
     fn close(&mut self, el: &ActiveEventLoop) {
         if let Some(p) = &self.player {
             self.closing = true;
-            p.command(true)
+            p.stop()
         } else {
             el.exit()
         }
@@ -417,7 +464,7 @@ impl ApplicationHandler<Event> for App {
                     self.next = Instant::now().checked_add(self.interval);
                 }
                 self.schedule();
-                if player::option("PLAY_FRAMES") != 0 {
+                if option("PLAY_FRAMES") != 0 {
                     self.cycles -= 1;
                 }
                 if let Some(g) = &mut self.gpu {
@@ -492,7 +539,7 @@ impl ApplicationHandler<Event> for App {
                     self.player
                         .as_ref()
                         .unwrap()
-                        .arrow(dir, event.state.is_pressed());
+                        .hold(dir, event.state.is_pressed());
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
@@ -504,7 +551,7 @@ impl ApplicationHandler<Event> for App {
                         self.space()
                     }
                     PhysicalKey::Code(KeyCode::KeyQ) if !event.repeat && self.player.is_some() => {
-                        self.player.as_ref().unwrap().command(true)
+                        self.player.as_ref().unwrap().stop()
                     }
                     PhysicalKey::Code(KeyCode::KeyQ) if !event.repeat && self.preview.is_some() => {
                         self.set_preview(None)
@@ -628,14 +675,14 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::Focused(false) => {
                 if let Some(p) = &self.player {
                     p.drag(false);
-                    p.arrow(0, false);
+                    p.hold(0, false);
                 }
                 if self.drag.take().is_some() {
                     self.turn(0.)
                 }
             }
             WindowEvent::Resized(_) if self.player.is_some() => {
-                self.player.as_ref().unwrap().command(true)
+                self.player.as_ref().unwrap().stop()
             }
             WindowEvent::Resized(s) => {
                 g.resize(s.width, s.height);

@@ -1,12 +1,25 @@
 use std::{env, path::PathBuf};
 fn main() {
-    let root = PathBuf::from(
-        env::var_os("FFMPEG_DIR").unwrap_or_else(|| "target/ffmpeg-9.1-full_build-shared".into()),
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let root = env::var_os("FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("target/ffmpeg-9.1-full_build-shared"));
+    assert!(
+        root.is_absolute()
+            && root.join("include/libavcodec/avcodec.h").is_file()
+            && root.join("lib/avformat.lib").is_file(),
+        "Set FFMPEG_DIR to the absolute FFmpeg 9.1 shared SDK directory or run task deps"
     );
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
-    println!("cargo:rerun-if-changed=src/frame.c");
-    cc::Build::new()
-        .file("src/frame.c")
+    println!("cargo:rerun-if-changed=src/metadata.h");
+    println!("cargo:rerun-if-changed=src/metadata.c");
+    let mut media = cc::Build::new();
+    if env::var_os("CARGO_FEATURE_APP").is_some() {
+        println!("cargo:rerun-if-changed=src/frame.c");
+        media.file("src/frame.c");
+    }
+    media
+        .file("src/metadata.c")
         .include(root.join("include"))
         .flag("/std:c11")
         .compile("frame");

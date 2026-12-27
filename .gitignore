@@ -1,3 +1,5 @@
 /target
 /android/target
 /dist
+/example/target
+/example/Cargo.lock

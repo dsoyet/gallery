@@ -1,17 +1,27 @@
 [package]
 name = "gallery"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
-winit = "0.30"
-wgpu = { version = "26", default-features = false, features = ["std","dx12","wgsl"] }
-pollster = "0.4"
-bytemuck = "1"
-windows = { version="0.58", features=["Win32_Graphics_DirectComposition","Win32_Graphics_Dxgi","Win32_UI_WindowsAndMessaging"] }
+winit = { version = "0.30", optional = true }
+wgpu = { version = "26", default-features = false, features = ["std", "dx12"] }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
+windows = "0.58"
 
 [build-dependencies]
 cc = "1"
 
+[[bin]]
+name = "gallery"
+required-features = ["app"]
+
 [features]
-bench = []
+default = ["app"]
+app = [
+    "dep:winit", "dep:pollster", "dep:bytemuck", "wgpu/wgsl",
+    "windows/Win32_Graphics_DirectComposition", "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+bench = ["app"]

@@ -43,6 +43,75 @@ between 1.8 and 2.2 triggers projection.
 The FFmpeg build includes GPL components. See its bundled LICENSE and
 README.txt before redistribution. No FFmpeg binaries are tracked here.
 
+## Windows playback library
+
+The root package builds both the CLI and the library. A host can use
+`gallery = { git = "https://github.com/dsoyet/gallery" }`. Disable the default
+`app` feature to skip the CLI dependencies, WGSL and thumbnail extractor.
+Use the same wgpu major version throughout the host.
+
+```toml
+[dependencies]
+gallery = { git = "https://github.com/dsoyet/gallery", default-features = false }
+wgpu = { version = "26", default-features = false, features = ["std", "dx12"] }
+```
+
+To pin the library, add `rev = "<full commit SHA>"` inside the gallery table.
+The [standalone host](example) has its own Cargo workspace and uses the Git
+dependency. Copy that directory anywhere. From the copy, in an x64 MSVC
+developer PowerShell with Windows SDK `fxc.exe` on PATH, run the following.
+Use the extracted [Gyan FFmpeg 9.1 shared SDK](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z)
+with `include`, `lib` (MSVC import libraries) and `bin` from the same archive.
+The SHA-256 is in Taskfile.yml. The build script compiles HLSL from the
+package into Cargo's OUT_DIR and downloads nothing.
+
+```powershell
+$env:FFMPEG_DIR = 'D:\SDK\ffmpeg-9.1-full_build-shared'
+cargo build --release
+foreach ($dll in 'avcodec-63','avformat-63','avutil-61','swscale-10','swresample-7') {
+    Copy-Item "$env:FFMPEG_DIR\bin\$dll.dll" target\release -Force
+}
+.\target\release\gallery-host.exe D:\Videos\sample.mp4
+```
+
+Deploy those DLLs beside the final executable, adjusting the destination for
+custom target directories. The example accepts Space, arrows, left drag,
+wheel and Escape.
+
+```rust
+use gallery::{Player, Projection, Start};
+use std::time::Duration;
+
+// surface is an Arc<wgpu::Surface<'static>> configured for Bgra8Unorm.
+let player = Player::open(path, Start::At(Duration::from_secs(12)),
+    Projection::Auto, &device, &queue, surface.clone(),
+    move |state| { let _ = proxy.send_event(state); })?;
+// Keep player in the host until completion.
+```
+
+- Supply the DX12 device and queue used to configure the surface, with no
+  outstanding frame. Fifo and a maximum frame latency of one match Gallery.
+  The player retains the handles and owns full-window acquisition and Present.
+  Keep the window alive. On resize or close, call `stop()` and wait for the
+  completion event before reconfiguring, drawing again or destroying the window.
+- Opening starts playback on a worker. `Start::At` uses relative media time
+  (microsecond precision). `Start::Frame` accepts exact video stream PTS ticks
+  and an optional absolute audio origin in microseconds. `position()` reports
+  the last submitted frame, `duration()` the stream or container duration.
+  Both return optional durations. Missing timing information can limit accuracy.
+- `state()` reports playback intent during startup. `set_paused(true/false)`
+  pauses/resumes. `seek(-1)` or `seek(1)` requests a keyframe about 60 seconds
+  away. Pending steps accumulate in one slot. For Gallery-style holds use
+  `hold(direction, down)` and drive `repeat(now)` at its returned deadline.
+- Centered cover is automatic. Select `Auto`, `Flat`, `Vr180Left` or
+  `Vr180Right` at open. For SBS use `set_view(yaw, pitch, vertical_fov)`
+  in radians or `drag(down)` and `motion(dx, dy, wheel_steps)`. A dedicated
+  VR worker can redraw the retained decoder surface while paused.
+- Setup errors return immediately. After a successful open, the completion
+  callback runs once on the playback worker after resource cleanup with
+  `State::Ended`, `Stopped` or `Failed(code)`. Forward it to the UI thread.
+  Stop and Drop request cancellation asynchronously.
+
 ## Thumbnail rendering
 
 Windows overlaps extraction with device startup. It packs cropped limited-range

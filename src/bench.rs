@@ -81,7 +81,7 @@ impl Bench {
 }
 impl App {
     pub fn measure(&mut self, el: &ActiveEventLoop, first: usize, end: usize) {
-        if player::option("PLAY_FRAMES") != 0 {
+        if option("PLAY_FRAMES") != 0 {
             if self.cycles <= 0 {
                 if self.clock.phase == 0 {
                     eprintln!("preview_restored={}", self.shown.is_some());
@@ -97,7 +97,7 @@ impl App {
             if self.count == 0 {
                 return;
             }
-            let step = player::option("PLAY_CYCLES").max(1) - self.cycles;
+            let step = option("PLAY_CYCLES").max(1) - self.cycles;
             let index = step as usize % self.count.min(self.n * self.n);
             let tick = step as usize % self.frames;
             if self.shown == Some((index, tick)) {
@@ -173,7 +173,7 @@ impl App {
         }
     }
     pub fn drive(&mut self, el: &ActiveEventLoop) {
-        if player::option("PLAY_FRAMES") != 0 {
+        if option("PLAY_FRAMES") != 0 {
             return;
         }
         let b = &mut self.clock;

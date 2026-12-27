@@ -1,0 +1,13 @@
+[package]
+name = "gallery-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gallery = { git = "https://github.com/dsoyet/gallery", default-features = false }
+wgpu = { version = "26", default-features = false, features = ["std", "dx12"] }
+winit = "0.30"
+pollster = "0.4"

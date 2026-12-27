@@ -16,7 +16,7 @@ pub struct Gpu {
     _target: IDCompositionTarget,
     pub window: Arc<Window>,
     pub device: Device,
-    queue: Queue,
+    pub queue: Queue,
     config: SurfaceConfiguration,
     pipeline: RenderPipeline,
     sampler: Sampler,
@@ -36,14 +36,7 @@ pub struct Tile {
 }
 
 // Inverse-map the viewport into source space. Both rotated extents must fit.
-pub fn crop(aspect: f32, angle: f32, cell: f32, x: f32, y: f32) -> [f32; 2] {
-    let (s, c) = angle.to_radians().sin_cos();
-    let scale = ((cell * c.abs() + s.abs()) / aspect).max(cell * s.abs() + c.abs());
-    [
-        0.5 + (x * cell * c - y * s) / (aspect * scale),
-        0.5 + (x * cell * s + y * c) / scale,
-    ]
-}
+use gallery::crop;
 
 // Adjacent cells share integer edges even when the display is not divisible by n.
 pub fn cell_rect([w, h]: [u32; 2], n: usize, i: usize) -> ([u32; 2], [u32; 2]) {

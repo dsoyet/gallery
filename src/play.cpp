@@ -1,7 +1,7 @@
 #define NOMINMAX
 extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
+#include "metadata.h"
 #include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -331,15 +331,15 @@ struct Renderer {
     }
 };
 
-extern "C" int take_steps(void *);
-extern "C" uint64_t elapsed_seek(void *, int);
-extern "C" int control(void *, int);
-extern "C" ID3D12Resource *acquire(void *);
-extern "C" void present_frame(void *, int);
-extern "C" int queue_video(void *, bool);
-extern "C" void draw_done(void *, int, bool);
-extern "C" bool await_draw(void *, bool);
-extern "C" bool sample_view(void *, float *, int64_t *);
+extern "C" int gallery_take_steps(void *);
+extern "C" uint64_t gallery_elapsed_seek(void *, int);
+extern "C" int gallery_control(void *, int);
+extern "C" ID3D12Resource *gallery_acquire(void *, float *);
+extern "C" void gallery_present_frame(void *, int);
+extern "C" int gallery_queue_video(void *, bool);
+extern "C" void gallery_draw_done(void *, int, bool);
+extern "C" bool gallery_await_draw(void *, bool);
+extern "C" bool gallery_sample_view(void *, float *, int64_t *);
 
 // Only this worker accesses the swap chain and renderer during VR playback.
 // A single outstanding frame keeps the existing audio clock and seek semantics.
@@ -361,7 +361,7 @@ struct Projection {
             return;
         worker = std::async(std::launch::async, [this] {
             try {
-                while (await_draw(user, !videos))
+                while (gallery_await_draw(user, !videos))
                     draw(true);
             } catch (int error) {
                 finish(error);
@@ -372,7 +372,7 @@ struct Projection {
     }
     void stop() {
         if (worker.valid()) {
-            queue_video(user, true);
+            gallery_queue_video(user, true);
             worker.get();
         }
     }
@@ -381,13 +381,13 @@ struct Projection {
     }
     void finish(int status) {
         // Negative errors also wake a paused producer on redraw failure.
-        draw_done(user, status, videos != 0);
+        gallery_draw_done(user, status, videos != 0);
     }
     bool submit(AVFrame *frame) {
         pending = frame;
         if (!worker.valid())
             return draw(false);
-        int result = queue_video(user, false);
+        int result = gallery_queue_video(user, false);
         if (result < 0)
             throw result;
         return result == 1;
@@ -395,18 +395,24 @@ struct Projection {
     bool draw(bool vr) {
         bool measure = !!renderer.query;
         auto before = measure ? av_gettime_relative() : 0;
-        auto target = acquire(session);
+        auto target = gallery_acquire(session, k);
         if (!target)
             throw -21;
+        if (!videos) {
+            ComPtr<ID3D12Device> owner;
+            check(target->GetDevice(IID_PPV_ARGS(&owner)));
+            if (owner.Get() != renderer.dev || target->GetDesc().Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+                throw -21;
+        }
         auto acquired = measure ? av_gettime_relative() : 0;
         acquireMax = std::max(acquireMax, acquired - before);
         int64_t age = -1;
-        bool video = !vr || sample_view(user, k + 16, &age);
+        bool video = !vr || gallery_sample_view(user, k + 16, &age);
         bool fresh = video;
         // A superseded seek must not swallow a simultaneous view update.
         for (;;) {
-            if (fresh && videos && control(user, 0) >= 2) {
-                if (age < 0 || control(user, 0) == 2) {
+            if (fresh && videos && gallery_control(user, 0) >= 2) {
+                if (age < 0 || gallery_control(user, 0) == 2) {
                     if (vr) finish(2);
                     return false;
                 }
@@ -415,12 +421,12 @@ struct Projection {
             try {
                 renderer.draw(target, fresh ? pending : renderer.current.held, k, !fresh);
             } catch (...) {
-                present_frame(session, 0);
+                gallery_present_frame(session, 0);
                 throw;
             }
-            if (!fresh || !videos || control(user, 0) < 2) break;
+            if (!fresh || !videos || gallery_control(user, 0) < 2) break;
         }
-        present_frame(session, fresh ? 1 : 2);
+        gallery_present_frame(session, fresh ? 1 : 2);
         if (measure) {
             auto now = av_gettime_relative();
             drawMax = std::max(drawMax, now - acquired);
@@ -456,7 +462,7 @@ struct Projection {
         distribution("view_interval", intervals);
     }
 };
-static int interrupt(void *p) { return control(p, 0) == 2; }
+static int interrupt(void *p) { return gallery_control(p, 0) == 2; }
 static int deny(AVFormatContext *, AVIOContext **, const char *, int, AVDictionary **) {
     return AVERROR(EACCES);
 }
@@ -539,7 +545,7 @@ struct Reader {
         // Bound demux work and never feed an arbitrary delta frame after flush.
         int skip = seekUser ? 4096 : 0;
         for (;;) {
-            if (seekUser && control(seekUser, 0) >= 2)
+            if (seekUser && gallery_control(seekUser, 0) >= 2)
                 return false;
             int status = avcodec_receive_frame(ctx, frame);
             if (status == 0) {
@@ -592,7 +598,7 @@ struct Timer {
         if (handle && SetWaitableTimer(handle, &t, 0, nullptr, nullptr, FALSE))
             WaitForSingleObject(handle, 50);
         else
-            control(user, int(-t.QuadPart / 10));
+            gallery_control(user, int(-t.QuadPart / 10));
     }
 };
 struct Audio {
@@ -700,8 +706,11 @@ struct Audio {
         }
     }
 };
-extern "C" int play(void *session, void *user, const char *path, ID3D12Device *dev,
-                    ID3D12CommandQueue *queue, int64_t ts, int64_t audioOrigin, float *k, int limit,
+extern "C" void gallery_configure(void *, void *, float *, float, float, int, int, int64_t);
+extern "C" void gallery_position(void *, int64_t);
+
+extern "C" int gallery_play(void *session, void *user, const char *path, ID3D12Device *dev,
+                    ID3D12CommandQueue *queue, int64_t ts, int64_t audioOrigin, bool exact, float *k, int limit,
                     int ring, int soft, int copy) {
     auto begin = av_gettime_relative();
     try {
@@ -719,6 +728,15 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
         }
         Reader v;
         v.open(path, user, AVMEDIA_TYPE_VIDEO, soft ? nullptr : dev);
+        auto tb = v.stream->time_base;
+        auto start = v.stream->start_time == AV_NOPTS_VALUE
+                         ? (v.fmt->start_time == AV_NOPTS_VALUE ? 0 : v.fmt->start_time)
+                         : av_rescale_q(v.stream->start_time, tb, AV_TIME_BASE_Q);
+        auto length = v.stream->duration > 0
+                          ? av_rescale_q(v.stream->duration, tb, AV_TIME_BASE_Q)
+                          : v.fmt->duration;
+        if (!exact)
+            ts = av_rescale_q(av_sat_add64(start, ts), AV_TIME_BASE_Q, tb);
         auto opened = av_gettime_relative();
         // Some indexes seek by DTS, so a reordered sync frame can land
         // after the requested PTS. Retry from an earlier keyframe in that case.
@@ -728,7 +746,7 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                 if (interrupt(user))
                     throw AVERROR_EXIT;
                 auto pts = v.frame->best_effort_timestamp;
-                if (ts == AV_NOPTS_VALUE || pts == ts)
+                if (ts == AV_NOPTS_VALUE || pts == ts || (!exact && (pts >= ts || pts == AV_NOPTS_VALUE)))
                     return true;
                 if (pts != AV_NOPTS_VALUE && pts > ts)
                     return false;
@@ -742,6 +760,10 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
         }
         if (!soft && v.frame->format != AV_PIX_FMT_D3D12)
             throw -22;
+        float aspect = 1, angle = 0;
+        int mirror = 0;
+        gallery_geometry(v.fmt, v.stream, v.frame, &aspect, &angle, &mirror);
+        gallery_configure(session, user, k, aspect, angle, mirror, gallery_eye(v.frame, v.stream), length);
         auto decoded = av_gettime_relative();
         Renderer renderer(dev, queue, ring);
         renderer.copy = copy != 0;
@@ -773,16 +795,16 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
         int64_t endTime = 0;
         auto wait = [&](int64_t due) {
             for (;;) {
-                int state = control(user, 0);
+                int state = gallery_control(user, 0);
                 if (state >= 2)
                     return false;
                 if (state == 1) {
                     auto pause = av_gettime_relative();
                     if (audio.wave)
                         waveOutPause(audio.wave);
-                    control(user, -1);
+                    gallery_control(user, -1);
                     base += av_gettime_relative() - pause;
-                    if (audio.wave && control(user, 0) == 0)
+                    if (audio.wave && gallery_control(user, 0) == 0)
                         waveOutRestart(audio.wave);
                     continue;
                 }
@@ -818,13 +840,6 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                 timer.sleep(user, remaining);
             }
         };
-        auto tb = v.stream->time_base;
-        auto start = v.stream->start_time == AV_NOPTS_VALUE
-                         ? (v.fmt->start_time == AV_NOPTS_VALUE ? 0 : v.fmt->start_time)
-                         : av_rescale_q(v.stream->start_time, tb, AV_TIME_BASE_Q);
-        auto length = v.stream->duration > 0
-                          ? av_rescale_q(v.stream->duration, tb, AV_TIME_BASE_Q)
-                          : v.fmt->duration;
         auto end = length > 0 ? av_sat_add64(start, length - 1) : INT64_MAX;
         auto logical = origin;
         bool seeking = false;
@@ -834,12 +849,12 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
             if (interrupt(user))
                 break;
             bool sparse = false;
-            bool jump = submitted && control(user, 0) == 3;
+            bool jump = submitted && gallery_control(user, 0) == 3;
             if (jump) {
                 if (!seeking && audio.wave)
                     waveOutPause(audio.wave);
                 seeking = true;
-                auto steps = take_steps(user);
+                auto steps = gallery_take_steps(user);
                 logical = std::clamp(av_sat_add64(logical, steps * 60000000LL), start, end);
                 auto beginSeek = limit ? av_gettime_relative() : 0;
                 auto tick = av_rescale_q(logical, AV_TIME_BASE_Q, tb);
@@ -872,21 +887,21 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                          av_sat_add64(behind, ahead) > 60000000;
                 bool forward = ahead < behind;
                 bool ok = land(forward ? 0 : AVSEEK_FLAG_BACKWARD);
-                if (control(user, 0) >= 2)
+                if (gallery_control(user, 0) >= 2)
                     continue;
                 if (!ok || (steps > 0 && v.pts <= lastPts && logical > lastPts) ||
                     (steps < 0 && v.pts >= lastPts && logical < lastPts)) {
                     // A GOP can exceed the step. Try the following sync sample.
                     ok = land(forward ? AVSEEK_FLAG_BACKWARD : 0);
-                    if (!ok && control(user, 0) < 2)
+                    if (!ok && gallery_control(user, 0) < 2)
                         ok = land(AVSEEK_FLAG_BACKWARD);
                 }
-                if (control(user, 0) >= 2)
+                if (gallery_control(user, 0) >= 2)
                     continue;
                 if (!ok) {
                     tick = av_rescale_q(lastPts, AV_TIME_BASE_Q, tb);
                     if (!land(AVSEEK_FLAG_BACKWARD)) {
-                        if (control(user, 0) >= 2)
+                        if (gallery_control(user, 0) >= 2)
                             continue;
                         break;
                     }
@@ -897,7 +912,7 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                 endTime = 0;
             } else if (submitted) {
                 if (!nextFrame()) {
-                    if (endTime > 0 && !wait(endTime) && control(user, 0) == 3)
+                    if (endTime > 0 && !wait(endTime) && gallery_control(user, 0) == 3)
                         continue;
                     break;
                 }
@@ -916,11 +931,12 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                 }
             } else if (interrupt(user))
                 return 0;
-            if (submitted && control(user, 0) >= 2)
+            if (submitted && gallery_control(user, 0) >= 2)
                 continue;
             auto before = limit ? av_gettime_relative() : 0;
             if (!projection.submit(v.frame))
                 continue;
+            gallery_position(user, av_sat_sub64(v.pts, start));
             ++submitted;
             auto now = av_gettime_relative();
             if (lastPts == v.pts)
@@ -930,12 +946,12 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                 if (limit)
                     fprintf(stderr, "jump_us=%llu error_us=%lld seek_us=%lld read_us=%lld "
                                     "decode_us=%lld draw_us=%lld pts_us=%lld\n",
-                            elapsed_seek(user, 0), av_sat_sub64(origin, logical), seekTime, v.readTime,
+                            gallery_elapsed_seek(user, 0), av_sat_sub64(origin, logical), seekTime, v.readTime,
                             decodeTime, now - before, origin);
                 if (sparse || av_sat_sub64(origin, logical) >= 30000000 ||
                     av_sat_sub64(logical, origin) >= 30000000)
                     logical = origin;
-                if (control(user, -1) != 0)
+                if (gallery_control(user, -1) != 0)
                     continue;
                 if (audio.wave) {
                     try {
@@ -947,19 +963,19 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                     }
                 }
                 base = av_gettime_relative();
-                if (control(user, 0) == 0 && audio.wave)
+                if (gallery_control(user, 0) == 0 && audio.wave)
                     waveOutRestart(audio.wave);
                 seeking = false;
                 resumed = true;
                 if (limit) {
                     sync.clear();
                     fprintf(stderr, "drops_before_resume=%d\n", drops);
-                    fprintf(stderr, "resume_us=%llu audio=%d\n", elapsed_seek(user, 1), !!audio.wave);
+                    fprintf(stderr, "resume_us=%llu audio=%d\n", gallery_elapsed_seek(user, 1), !!audio.wave);
                 }
             }
             if (!jump && resumed) {
                 if (limit)
-                    fprintf(stderr, "resume_frame_us=%llu\n", elapsed_seek(user, 1));
+                    fprintf(stderr, "resume_frame_us=%llu\n", gallery_elapsed_seek(user, 1));
                 resumed = false;
             }
             logical = v.pts;
@@ -981,7 +997,7 @@ extern "C" int play(void *session, void *user, const char *path, ID3D12Device *d
                     fprintf(stderr,
                             "open_us=%lld seek_decode_us=%lld render_us=%lld audio_wait_us=%lld\n",
                             opened - begin, decoded - opened, now - decoded, base - now);
-                if (audio.wave && control(user, 0) == 0)
+                if (audio.wave && gallery_control(user, 0) == 0)
                     waveOutRestart(audio.wave);
                 if (limit)
                     fprintf(stderr,
