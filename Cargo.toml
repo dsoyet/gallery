@@ -4,3 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+winit = "0.30"
+wgpu = { version = "26", default-features = false, features = ["std","dx12","wgsl"] }
+pollster = "0.4"
+bytemuck = "1"
+windows = { version="0.58", features=["Win32_Graphics_DirectComposition","Win32_Graphics_Dxgi","Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+cc = "1"
+
+[features]
+bench = []

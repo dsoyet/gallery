@@ -1,0 +1,329 @@
+# Gallery
+
+Windows x64, Rust stable (MSVC), MSVC + Windows SDK (including fxc.exe), Task and PowerShell 7.
+Run in a developer PowerShell. With portable MSVC, activate it first.
+
+```powershell
+$root = msvc get-path
+. "$root\activate.ps1"
+task build
+task test
+task run -- D:\Videos --grid 3x3 --animated
+task run -- D:\Videos --animated --interval 1.5
+task bench -- D:\Videos -Repeat 3
+```
+
+The first build downloads the pinned Gyan FFmpeg 9.1 shared build into
+`target/` and checks its SHA-256. Task stages the five runtime DLLs beside
+the release executable. No FFmpeg PATH changes are needed.
+
+```powershell
+.\target\release\gallery.exe D:\Videos
+```
+
+Use a vertical drag, the wheel or Page Up/Down. Hold ↑/← for previous
+pages or ↓/→ for next pages. Click a loaded thumbnail to fill the screen.
+Press Space in the preview to play from the displayed sample. Space pauses
+or resumes. During playback or pause, ←/→ jumps about 60 seconds to a
+random access frame. Hold to repeat every 150 ms with audio muted. Release
+to continue from the displayed frame or stay paused. Q stops playback and restores the preview, as does end of video.
+Q in preview returns to the same grid page. Esc exits.
+Animated previews cycle through ten samples per video. The default interval
+is three seconds. `--interval` accepts positive seconds, including fractions.
+The first image appears as soon as it is ready.
+VR180 SBS previews show a forward-facing perspective of the left eye.
+During VR playback, hold the left mouse button and drag right or down to
+look right or down. Scroll up to zoom in and down to zoom out. Each wheel
+step changes vertical FOV by 5° within 30°–120°. Drag sensitivity is
+0.002 radians per logical pixel. Pause and seeking preserve the view and
+allow changes. Each new playback starts facing forward at 1.465 radians.
+Directions outside the recorded hemisphere appear black.
+Without stereo or projection metadata, a width/height ratio strictly
+between 1.8 and 2.2 triggers projection.
+The FFmpeg build includes GPL components. See its bundled LICENSE and
+README.txt before redistribution. No FFmpeg binaries are tracked here.
+
+## Thumbnail rendering
+
+Windows overlaps extraction with device startup. It packs cropped limited-range
+8-bit 4:2:0 eye planes into an R8 texture when possible. Other formats use
+FFmpeg color conversion. The projection pass writes the physical cell directly
+for unrotated VR. Ordinary covers keep enough pixels for the rotated crop.
+The cache schedules only current and upcoming batches when the estimated
+working set exceeds 512 MiB. Preview upgrades reuse the sampling slot and
+must match its decoded PTS. Benchmark builds report texture extents, input
+bytes and asynchronous GPU projection timestamps when supported.
+
+For a repeatable resolution check on an NVENC host, run
+`task fixture:detail` and open `target/detail`. The 8192×4096 HEVC frame
+contains alternating five-pixel vertical bars in the left eye and a uniform
+right eye. Compare the center 200 physical pixels of the first tile with
+the expected square wave. For each pixel center at horizontal offset x
+from the tile center, the source coordinate is
+`4096 * (0.5 + atan(2 * x * tan(1.465 / 2) / H) / pi)`, where H is the
+larger of tile height and 9/16 of tile width. Values modulo ten below
+five are bright. Correlation with the expected polarity rejects false
+detail from aliasing. Use the actual tile boundaries on each device.
+
+## Benchmark
+
+Choose a directory with at least 18 videos. The release benchmark runs
+both grid sizes in static and animated modes. Each run starts a new process
+with an empty thumbnail cache. Windows file caching is left intact.
+`loader_ms` estimates launch to Rust entry. Add it to `first_ms` and
+`page_ms` for launch-to-present times. These measure CPU submission through
+present, excluding compositor and panel latency. Failed slots count as
+resolved and are reported separately.
+
+`warm_ms` includes initialization, the visible previews and the next
+page's static frames. Throughput divides uploaded frames by this full time.
+`hit_us` times a cached turn through present. Drag percentiles measure
+consecutive presents during synthetic continuous movement between the first
+two pages. The benchmark then advances 30 times at intervals of at least
+15 ms, wrapping to the start. `rapid_page_ms` measures the final visible
+page from the last request. `settle_ms` includes remaining preview and
+prefetch work. Stage means cover uploaded frames. CPU is normalized across
+logical processors. Windows GPU 3D usage and dedicated memory are sampled
+approximately every 200 ms. Ignore GPU fields when there are no samples.
+
+Set `$env:DRAG_MS` (default 2000) and `$env:RAPID_STEPS` (default 30)
+for longer trials. The benchmark task restores the normal release build.
+
+## Playback
+
+The selected sample stores the decoded frame timestamp in video stream ticks.
+One worker owns the surface during playback. For VR, a dedicated thread
+waits for either a due frame or a view change. The decoder lends one frame
+until the render thread acknowledges it. Input coalesces while waiting for
+the FIFO swap chain. After acquisition the renderer reads the latest angles
+and FOV into D3D12 root constants. The vertex shader rotates unnormalized
+rays, then the pixel shader maps them to the selected hemisphere and clamps
+both plane filters within the eye. Redraws reuse the presented frame without
+waiting on the decoder. On replacement, the old frame moves to the new
+draw's fence slot. With no input, paused playback blocks. FFmpeg D3D12VA uses the
+wgpu DX12 device. The graphics queue waits for the video fence, samples
+the NV12 or P010 planes directly and renders to the existing BGRA back buffer.
+The draw restores both resources to COMMON/PRESENT. Each in-flight slot
+retains its AVFrame until its graphics fence completes. The shader handles
+SDR range, matrix, cover, orientation and VR180 projection in a single draw.
+Unsupported hardware starts a software decoder with BGRA conversion and
+upload. Audio uses 48 kHz stereo PCM and the Windows waveOut sample cursor.
+Without an audio endpoint or audio stream, playback uses a monotonic clock.
+
+Use a directory containing one video for comparable trials. With several
+videos, cycles rotate through the first grid page. Use a developer PowerShell.
+
+```powershell
+task decode FILE=D:\Videos\example.mp4 START=100
+task playback FRAMES=240 -- D:\Videos -Repeat 3
+task playback FRAMES=240 -- D:\Videos -Ring 1 -Copy
+task playback FRAMES=240 -- D:\Videos -Software
+task playback FRAMES=12 -- D:\Videos -Cycles 100 -Animated -Pause
+task playback FRAMES=54100 -- D:\Long30fps
+task playback FRAMES=108100 -- D:\Long60fps
+```
+
+### VR interaction
+
+Use a VR directory with enough footage after the preview timestamp.
+The benchmark injects motion directly into the playback input handler.
+MS controls duration, US controls the requested event period, and MODE
+selects drag (0), wheel (1) or both (2). Use -Pause for a stationary source.
+
+```powershell
+task view MS=62000 -- D:\Copy
+task view MS=5000 MODE=1 -- D:\Copy -Pause
+task view MS=5000 MODE=2 US=125 -- D:\Copy
+$env:VIEW_MS=7000
+$env:VIEW_US=1000
+task seek COUNT=35 -- D:\Copy
+Remove-Item Env:VIEW_MS,Env:VIEW_US
+```
+
+`video` counts newly submitted video frames and `redraw` counts presentations
+of the retained surface. `view_interval` and `view_fps` include both types
+when they consume new input. `input_present` measures the latest coalesced
+input to Present return, excluding OS delivery and scanout. `gpu_draw` uses
+timestamp pairs around the first 32,768 draws, including projection,
+sampling and color conversion. Query readback carries no video pixels.
+
+### Keyframe seeking
+
+```powershell
+task seek -- D:\Videos
+task seek COUNT=1100 MS=30 SPAN=3 -- D:\Videos
+task seek COUNT=20 MS=30 SPAN=1 -- D:\Videos -Pause -Software
+task seek COUNT=100 MS=3 EXIT=1 -- D:\Videos
+```
+
+Use one long video per directory for comparisons. The benchmark injects
+40 requests at 150 ms intervals by default into the same player command
+handler, reversing every three requests. COUNT, MS and SPAN override these
+values. EXIT=1 stops during the hold. With -Pause, playback stays paused
+until 250 ms after release. Otherwise the benchmark allows two seconds of
+playback after release before stopping.
+
+jump_us measures command dispatch through return from present, excluding
+OS keyboard delivery and scanout. Compare requests with presented to see
+coalescing. Percentiles use submitted jumps only. error_us is signed frame
+PTS minus the clamped logical target. seek_us includes index lookup, demux
+seek and flush, read_us covers packet reads, decode_us covers remaining
+decoder work, and draw_us includes surface acquisition and submission.
+resume_us ends at clock restart and resume_frame_us at the next normal
+presentation. peak_position_us and peak_refill_us separate audio device
+position queries from queue refills. av_p95_us uses samples after restart.
+A short run may include cold reads. Repeat with the same source to measure warm caches.
+
+The player uses container sync entries as hints, checks the packet and
+decoded keyframe flags, and tries the other side on failure or lack of
+progress. For sparse indexes it can skip up to 4096 packets looking for a
+sync packet. Long GOPs can make the jump larger than 60 seconds. At the
+edges the nearest available access point can repeat. The audio device
+stays paused while seeking and is refilled at the actual video timestamp.
+
+### Playback metrics
+
+The decode task measures 300 frames to a null sink per backend. Divide
+the actual frame count by FFmpeg rtime. Playback starts via the same
+Space handler as manual input. Use FRAMES=-1 for natural EOF. The ring
+accepts 1–3 slots. Copy adds one GPU copy per frame. Pause toggles twice
+per pause point after frames 3 and 8. The cycle check requires one report
+per session and exact first PTS. Use a long enough source for soak tests.
+
+Times are microseconds unless labeled otherwise. space_us ends after the
+first present call. Frame intervals cover submitted frames, including pauses.
+fps is stream metadata, submit_fps is measured from first to last submission,
+and neither measures monitor scanout. drops counts late discards, repeat
+counts consecutive equal PTS. av_p95_us compares submitted PTS with audio
+device position (-1 without audio). direct_srv compares native resource
+identity. first_ps_invocations is a GPU pipeline query. Transfer counters
+cover application video pixel data only, excluding decoder-internal work,
+compressed packets, benchmark statistics and compositor activity. Copy
+engine utilization does not account for copies executed on the 3D queue.
+
+The source must have enough footage after the selected sample. A positive
+frame limit fails the task if EOF arrives early. Playback benchmarks leave
+the restored preview idle for 800 ms to sample resource release. Process
+CPU and engine averages include startup and this idle period. The last
+working set and VRAM samples are estimates and may include driver caches.
+
+
+The peak stage times separate packet reads, decoder calls, audio servicing,
+surface acquisition and draw through present. They measure CPU elapsed
+time, including waits. GPU execution can overlap these calls. Audio starts
+opening at Space. audio_wait_us captures any remaining initialization after
+the first present. The video clock starts when the audio device resumes.
+
+### Reproduce the synthetic 8K soak
+
+On an HEVC NVENC-capable GPU, create a seven-second P010 input and remux
+306 copies. This requires about 1.8 GB. Keep the output directory empty
+before generating the fixture. The command plays 108,100 submissions
+starting at the static thumbnail, about 30 minutes at 60 fps.
+
+```powershell
+task deps
+$ff = ".\target\ffmpeg-9.1-full_build-shared\bin\ffmpeg.exe"
+New-Item -ItemType Directory -Force target/soak8
+& $ff -f lavfi -i testsrc2=size=7680x4320:rate=60 -vf format=p010le -t 7 -c:v hevc_nvenc -g 60 target/seed8.mkv
+& $ff -stream_loop 305 -i target/seed8.mkv -map 0:v -c copy target/soak8/test.mkv
+task playback FRAMES=108100 -- target/soak8
+```
+
+## Android ARM64
+
+Build on Windows with Rust stable (aarch64-linux-android), cargo-apk2 1.7,
+Temurin 25, SDK 36, NDK r30 and Build Tools 36.0.0. Set ANDROID_HOME and
+ANDROID_NDK_HOME. Use a single authorized ARM64 device running API 31 or
+later. Vulkan playback requires API 33 or later.
+
+```powershell
+task build:android
+task test:android
+task run:android
+task run:android -- --ez animated false
+task bench:android
+task bench:android -- -Mode samplers -Rounds 3
+task bench:android -- -Mode scroll -Hz 120
+task bench:android -- -Mode scroll -Hz 144
+task bench:android -- -Mode rotation -Rounds 10
+task bench:android -- -Mode matrix
+task bench:android -- -Mode seek -Uncached
+task bench:android -- -Mode seek
+task bench:android -- -Mode stress
+task bench:android -- -Mode view
+task bench:android -- -Mode soak -Seconds 1800
+```
+
+The ARM64 release build is in `dist/gallery-arm64.apk`. The build creates
+a local test key in `android/target`. Keep that key to install subsequent
+updates. Use cargo-apk2 signing overrides for distribution. The build sets
+the Java bytecode target to 17 for D8. No Gradle project is needed.
+
+On first launch choose a document tree. Gallery persists read access and
+lists videos directly in that directory. Scroll vertically through full-width
+thumbnails in portrait. Video heights account for rotation and pixel aspect
+ratio. VR180 previews use a 16:9 projection. Tap a thumbnail for landscape
+fullscreen preview and tap again to play. Tap the middle to
+pause or resume, or tap the outer 20% to seek by about a minute. Hold an
+edge for repeated seeks. Drag VR180 video to look around and pinch to zoom.
+Back returns to landscape preview, then restores the portrait scroll position.
+Hold a thumbnail for half a second to choose another folder. Cancel to
+keep the current scroll position. Gallery remembers the last selected folder
+and releases the previous read grant.
+
+Normal launches animate thumbnails by default. They target the midpoint
+of each of ten equal intervals and advance every three seconds. Playback
+starts at the sampled frame. Benchmarks default to static thumbnails,
+which seek to the closest sync frame at one eighth of the duration.
+
+For device tests, `--ez bench true --es initial Download/Copy` opens the
+system folder picker at that location without replacing the saved folder.
+
+The Android feed uses its own viewport scheduler. Android
+framework code handles SAF, touch, MediaCodec thumbnail extraction and
+MediaPlayer playback including audio and clocks. The preferred renderer
+imports PRIVATE ImageReader hardware buffers through the Android Vulkan
+external memory extension, waits on the acquire fence and samples with
+YCbCr conversion in one draw. A foreign queue ownership transfer and a
+submission fence precede image reuse. The shader uses the driver conversion
+recommendation. HDR tone mapping and metadata-based stereo overrides are
+not implemented. The VR heuristic assumes left-eye SBS for ratios strictly
+between 1.8 and 2.2. Rotated video and older devices use SurfaceTexture
+with GLES. Force the comparison path with `--ez gles true`.
+
+The thumbnail sampler sends a sync sample to MediaCodec. A GLES pass samples
+the original external texture, projects the left eye for VR and scales to a
+physical-pixel cover. The cache holds the projected result and original PTS.
+This costs one GPU render into the cache. The system retriever fallback
+uses a Bitmap upload. Playback uses a separate surface and does not upload
+decoded bitmaps. The feed schedules visible first frames, up to three
+ahead and one behind. It retains dynamic images only within one row of
+the viewport and first images within eight rows. The cache has a 108-tile
+limit and soft byte budgets of 320 MiB on phones and 512 MiB on tablets.
+Under pressure, visible covers and the current and next turns take priority.
+Use `task install:android SERIAL=<serial>` or set ANDROID_SERIAL when multiple
+devices are connected. Decoder imports are bounded
+to 32 per Vulkan session. During paused seeks one previous settled image is
+retained for exact repeat requests. A hit can be displayed before the
+MediaPlayer seek completes.
+
+Scroll and rotation benchmarks use FFmpeg with libx264 on the host.
+The codec matrix also requires NVENC and libsvtav1. Benchmarks generate synthetic
+clips under `target/feed-fixtures` or `target/android-fixtures` and deploy to the app-specific
+`files/fixtures` directory. They restart Gallery and use ADB gestures at
+1280×2772 in the feed and 2772×1280 during playback. Leave the phone unlocked and dedicated to the run. The test
+entry accepts `--ez bench true`, an optional `--es prefix f.mp4`, and
+`--es sampler hardware`, `software` or `system`. The soak loops a short
+synthetic 8K60 clip. Use `adb logcat -s GalleryBench` for component names,
+frame counts, Vulkan imports and timings. The seek callback measures player
+completion. The next present measures the first subsequent Vulkan draw,
+which can differ from target display time. The scroll task uses 48 synthetic
+clips, including a rotated track. It samples SurfaceFlinger timestamps for
+30 seconds. Check the actual display mode before labelling results. Rotation
+timing ends at the first GL draw in the requested orientation. The rotation
+task checks that the top item and pixel offset survive each round trip.
+The view task captures FrameTimeline to `target/view.pftrace`. Optionally
+place Perfetto trace_processor_shell at `target/trace.exe` to run
+`android/display.sql`. Its distribution is for display composition.
+For GLES layer timestamps run `pwsh -File android/present.ps1` during motion.

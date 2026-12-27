@@ -1,0 +1,131 @@
+version: '3'
+
+env:
+  FFMPEG_DIR: '{{.ROOT_DIR}}/target/ffmpeg-9.1-full_build-shared'
+
+tasks:
+  deps:
+    status:
+      - test -f target/ffmpeg-9.1-full_build-shared/lib/avformat.lib
+      - test -f target/ffmpeg-9.1-full_build-shared/bin/avcodec-63.dll
+    cmds:
+      - mkdir -p target
+      - curl.exe -fLSs --retry 2 https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z -o target/ff.7z
+      - pwsh -NoProfile -Command "if ((Get-FileHash target/ff.7z).Hash -ne '6BC6F09CD4379ED914489728044C1E0115861A9D47F7A1C07D71B8BEC02708D7') { exit 1 }"
+      - tar.exe -xf target/ff.7z -C target
+  runtime:
+    deps: [deps]
+    internal: true
+    cmds:
+      - mkdir -p target/release
+      - |
+        pwsh -NoProfile -Command '
+          $ErrorActionPreference = "Stop"
+          foreach ($dll in "avcodec-63","avformat-63","avutil-61","swscale-10","swresample-7") {
+            $src = Get-Item "$env:FFMPEG_DIR/bin/$dll.dll"
+            $dest = "target/release/$dll.dll"
+            if (!(Test-Path $dest) -or (Get-Item $dest).LastWriteTimeUtc -ne $src.LastWriteTimeUtc) {
+              Copy-Item -LiteralPath $src.FullName -Destination $dest -Force
+            }
+          }'
+  build:
+    deps: [runtime]
+    cmds:
+      - cargo build --locked --release
+  test:
+    deps: [deps]
+    cmds:
+      - cargo fmt --check
+      - cargo clippy --locked --all-targets --all-features -- -D warnings
+      - cargo test --locked
+  run:
+    deps: [build]
+    cmds:
+      - target/release/gallery.exe {{.CLI_ARGS}}
+  bench:
+    deps: [runtime]
+    cmds:
+      - defer: cargo build --locked --release
+      - cargo build --locked --release --features bench
+      - pwsh -NoProfile -File bench.ps1 {{.CLI_ARGS}}
+  playback:
+    deps: [runtime]
+    cmds:
+      - defer: cargo build --locked --release
+      - cargo build --locked --release --features bench
+      - pwsh -NoProfile -File bench.ps1 -Frames {{.FRAMES | default "300"}} {{.CLI_ARGS}}
+  view:
+    env:
+      VIEW_MS: '{{.MS | default "60000"}}'
+      VIEW_US: '{{.US | default "1000"}}'
+      VIEW_MODE: '{{.MODE | default "0"}}'
+    deps: [runtime]
+    cmds: &interactive
+      - defer: cargo build --locked --release
+      - cargo build --locked --release --features bench
+      - pwsh -NoProfile -File bench.ps1 -Frames -1 {{.CLI_ARGS}}
+  seek:
+    env:
+      SEEK_COUNT: '{{.COUNT | default "40"}}'
+      SEEK_MS: '{{.MS | default "150"}}'
+      SEEK_SPAN: '{{.SPAN | default "3"}}'
+      SEEK_EXIT: '{{.EXIT | default "0"}}'
+    deps: [runtime]
+    cmds: *interactive
+  decode:
+    env:
+      INPUT_VIDEO: "{{.FILE}}"
+      SEEK_START: '{{.START | default "0"}}'
+    deps: [deps]
+    cmds:
+      - |
+        pwsh -NoProfile -Command '
+          $file = Get-Item -LiteralPath $env:INPUT_VIDEO -ErrorAction Stop
+          foreach ($backend in "d3d12va","d3d11va","cuda","none") {
+            $format = @{d3d12va="d3d12";d3d11va="d3d11";cuda="cuda";none="auto"}[$backend]
+            $argsList = @("-hwaccel",$backend)
+            if ($backend -ne "none") { $argsList += @("-hwaccel_output_format",$format) }
+            Write-Output "backend=$backend"
+            & "$env:FFMPEG_DIR/bin/ffmpeg.exe" -hide_banner -nostdin -benchmark @argsList -ss $env:SEEK_START -i $file.FullName -map 0:v:0 -an -frames:v 300 -f null -
+            if ($LASTEXITCODE) { Write-Warning "Unavailable backend or decode failure" }
+          }'
+  fixture:detail:
+    deps: [deps]
+    cmds:
+      - mkdir -p target/detail
+      - |
+        target/ffmpeg-9.1-full_build-shared/bin/ffmpeg.exe -nostdin -y -v error -f lavfi -i "nullsrc=s=8192x4096:r=1,geq=lum='if(lt(X,4096),if(lt(mod(X,10),5),220,32),100)':cb=128:cr=128" -frames:v 1 -c:v hevc_nvenc -qp 10 target/detail/stripes.mp4
+  build:android:
+    dir: android
+    env:
+      JDK_JAVAC_OPTIONS: '-source 17 -target 17'
+    cmds:
+      - mkdir -p target
+      - |
+        if [ ! -f target/test.keystore ]; then
+          keytool -genkeypair -keystore target/test.keystore -storepass android -keypass android -alias gallery -keyalg RSA -validity 3650 -dname CN=Gallery
+        fi
+      - cargo apk2 build --release --lib
+      - mkdir -p ../dist
+      - cp target/release/apk/gallery.apk ../dist/gallery-arm64.apk
+
+  install:android:
+    deps: [build:android]
+    cmds:
+      - adb {{if .SERIAL}}-s {{.SERIAL}}{{end}} install --no-incremental -r dist/gallery-arm64.apk
+  run:android:
+    deps: [install:android]
+    cmds:
+      - adb {{if .SERIAL}}-s {{.SERIAL}}{{end}} shell am start -W -n local.gallery/.Gallery {{.CLI_ARGS}}
+  test:android:
+    cmds:
+      - cargo test --manifest-path android/Cargo.toml
+      - javac -d android/target/tests android/java/Feed.java android/tests/FeedTest.java
+      - java -ea -cp android/target/tests local.gallery.FeedTest
+      - task: build:android
+  bench:android:
+    env:
+      ANDROID_SERIAL: '{{.SERIAL | default .ANDROID_SERIAL}}'
+    deps: [install:android]
+    cmds:
+      - pwsh -NoProfile -File android/bench.ps1 {{.CLI_ARGS}}

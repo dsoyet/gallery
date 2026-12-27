@@ -1,0 +1,37 @@
+[package]
+name = "gallery"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.android]
+package = "local.gallery"
+build_targets = ["aarch64-linux-android"]
+java_sources = "java"
+
+[package.metadata.android.sdk]
+min_sdk_version = 31
+target_sdk_version = 36
+
+[package.metadata.android.signing.release]
+path = "target/test.keystore"
+keystore_password = "android"
+
+[package.metadata.android.application]
+label = "Gallery"
+theme = "@android:style/Theme.Material.NoActionBar.Fullscreen"
+has_code = true
+
+[[package.metadata.android.application.activity]]
+name = "local.gallery.Gallery"
+orientation = "unspecified"
+config_changes = "orientation|screenSize|smallestScreenSize|keyboardHidden"
+exported = true
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
+
+[build-dependencies]
+cc = "1"
