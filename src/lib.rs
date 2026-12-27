@@ -116,6 +116,10 @@ impl Player {
             self.controls.motion(dx, dy, wheel)
         }
     }
+    /// Restore the default VR field of view without changing direction.
+    pub fn reset_fov(&self) {
+        self.controls.reset_fov()
+    }
     /// Absolute VR angles in radians, vertical FOV clamped to 30–120 degrees.
     pub fn set_view(&self, yaw: f32, pitch: f32, fov: f32) {
         use std::f32::consts::FRAC_PI_2 as B;
@@ -184,6 +188,14 @@ impl Default for View {
 }
 
 impl Controls {
+    fn reset_fov(&self) {
+        if let Some(view) = &mut self.0.input.lock().unwrap().view {
+            view.angles[2] = View::default().angles[2];
+            view.changed = Some(Instant::now());
+            self.0.render.notify_one();
+        }
+    }
+
     pub fn drag(&self, down: bool) {
         if let Some(view) = &mut self.0.input.lock().unwrap().view {
             view.dragging = down;
@@ -751,6 +763,10 @@ fn view_is_session_local_and_coalesces_during_pause_and_seek() {
     assert!(!sample_view(&p, &mut a, &mut age));
     assert!(age >= 0 && (a[0] - 0.2).abs() < 1e-6 && (a[1] + 0.2).abs() < 1e-6);
     assert!((a[2] - 1.465 + 10f32.to_radians()).abs() < 1e-6);
+    let [yaw, pitch, _] = a;
+    p.reset_fov();
+    sample_view(&p, &mut a, &mut age);
+    assert_eq!(a, [yaw, pitch, 1.465]);
     p.motion(5000., -5000., 100.);
     sample_view(&p, &mut a, &mut age);
     assert_eq!(a, [FRAC_PI_2, -FRAC_PI_2, 30f32.to_radians()]);
