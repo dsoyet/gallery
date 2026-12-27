@@ -20,7 +20,7 @@ use winit::{
     window::{Fullscreen, Window, WindowId},
 };
 
-mod schedule;
+use gallery::schedule;
 use schedule::{BATCH, PREVIEWS, plan};
 const WORKERS: usize = 8;
 fn parse_interval(arg: Option<&str>) -> Result<Duration, &'static str> {

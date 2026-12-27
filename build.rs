@@ -14,7 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/metadata.h");
     println!("cargo:rerun-if-changed=src/metadata.c");
     let mut media = cc::Build::new();
-    if env::var_os("CARGO_FEATURE_APP").is_some() {
+    if env::var_os("CARGO_FEATURE_THUMBNAILS").is_some() {
         println!("cargo:rerun-if-changed=src/frame.c");
         media.file("src/frame.c");
     }

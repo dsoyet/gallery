@@ -19,8 +19,9 @@ required-features = ["app"]
 
 [features]
 default = ["app"]
+thumbnails = ["dep:bytemuck", "wgpu/wgsl"]
 app = [
-    "dep:winit", "dep:pollster", "dep:bytemuck", "wgpu/wgsl",
+    "dep:winit", "dep:pollster", "thumbnails",
     "windows/Win32_Graphics_DirectComposition", "windows/Win32_Graphics_Dxgi",
     "windows/Win32_UI_WindowsAndMessaging",
 ]

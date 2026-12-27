@@ -15,54 +15,10 @@ pub enum Event {
     Ready(Key, Option<Picture>),
 }
 
-#[repr(C)]
-#[derive(Default)]
-pub struct Picture {
-    pixels: *mut u8,
-    pub width: u32,
-    pub height: u32,
-    pub aspect: f32,
-    pub angle: f32,
-    pub times: [i64; 3],
-    pub mirror: i32,
-    pub projection: [f32; 2],
-    pub pts: i64,
-    pub eye: i32,
-    pub audio_origin: i64,
-    pub viewport: [u32; 2],
-    pub target: [u32; 2],
-    pub luma: [f32; 2],
-}
-// The FFmpeg allocation has a single owner and no references back into the decoder.
-unsafe impl Send for Picture {}
-impl Picture {
-    pub fn stride(&self) -> u32 {
-        self.width * if self.luma[0] > 0. { 1 } else { 4 }
-    }
-    pub fn bytes(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(self.pixels, self.stride() as usize * self.height as usize)
-        }
-    }
-}
-impl Drop for Picture {
-    fn drop(&mut self) {
-        unsafe { release_pixels(self.pixels) }
-    }
-}
+pub use gallery::thumbnails::Picture;
 unsafe extern "C" {
     fn quiet();
     fn video_header(path: *const c_char) -> i32;
-    fn extract(
-        path: *const c_char,
-        sample: i32,
-        count: i32,
-        frames: i32,
-        width: u32,
-        height: u32,
-        out: *mut Picture,
-    ) -> i32;
-    fn release_pixels(p: *mut u8);
 }
 pub fn scan(
     dir: PathBuf,
@@ -144,31 +100,13 @@ fn workers(
                     break;
                 };
                 let path = &files[key.0];
-                let mut pics: [Picture; super::BATCH] = Default::default();
-                let name = local_url(path);
-                let count = if key.1 == 0 {
-                    1
-                } else {
-                    pics.len().min(frames - key.1)
-                };
-                let ok = unsafe {
-                    extract(
-                        name.as_ptr(),
-                        key.1 as i32,
-                        count as i32,
-                        frames as i32,
-                        width,
-                        height,
-                        pics.as_mut_ptr(),
-                    )
-                } == count as i32;
-                if !ok {
+                let pics = gallery::thumbnails::sample(path, key.1, frames, [width, height]);
+                if pics.iter().any(Option::is_none) {
                     eprintln!("Cannot extract frame from {}", path.display());
                 }
-                for (offset, p) in pics.into_iter().take(count).enumerate() {
-                    let valid = !p.pixels.is_null();
+                for (offset, p) in pics.into_iter().enumerate() {
                     if proxy
-                        .send_event(Event::Ready((key.0, key.1 + offset), valid.then_some(p)))
+                        .send_event(Event::Ready((key.0, key.1 + offset), p))
                         .is_err()
                     {
                         return;

@@ -1,4 +1,8 @@
 //! Full-surface Windows DX12 video playback. See [Player::open].
+#[cfg(feature = "thumbnails")]
+pub mod schedule;
+#[cfg(feature = "thumbnails")]
+pub mod thumbnails;
 use std::{
     ffi::{CString, c_char, c_void},
     path::Path,

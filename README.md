@@ -396,3 +396,10 @@ The view task captures FrameTimeline to `target/view.pftrace`. Optionally
 place Perfetto trace_processor_shell at `target/trace.exe` to run
 `android/display.sql`. Its distribution is for display composition.
 For GLES layer timestamps run `pwsh -File android/present.ps1` during motion.
+
+## Host thumbnails
+
+Enable `thumbnails` without `app`. Run `thumbnails::sample` on bounded workers using
+`schedule::plan` batch indices. Drop stale results before `Renderer::upload`.
+Use one Renderer per host device and call draw once per submission. Pass the
+displayed Tile's pts and optional audio origin (MIN means absent) to Start::Frame.

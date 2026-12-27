@@ -90,3 +90,8 @@ gallery D:\Videos --animated --interval 1.5
 - 首选 MediaExtractor、MediaCodec 硬解、PRIVATE AHardwareBuffer 和 Vulkan YCbCr 直采。禁止无谓像素回读，保证同步与表面生命周期。独立按需刷新视角，申请最高 144 Hz，不改系统设置。热跳转目标 10 ms，缓存滚动目标每刷新周期一帧。
 - REDMI K80 Ultra 真机验证 1080p AVC、4K HEVC/AV1、6K VR180、8K HEVC 10-bit 和 8K60 VR180。比较解码及缩略图路径，区分直采、GPU 复制、回读上传和软解。记录启动、缩略图、跳转、音画同步、输入、提交与实际显示分布、资源、温度和功耗。初次移植至少进出播放 100 次、跳转 1000 次、拖动 60 秒、最高稳定分辨率播放 30 分钟，检查异常、生命周期及资源释放。提供 build/run/test/bench 的 :android 任务和 release APK。
 - 本次浏览布局变更保留播放、跳转和 VR 核心。真机采样 30–60 秒，不重复半小时耐久测试。验证加载、滚动、切换、位置恢复和资源释放。在系统允许的 120/144 Hz 下分别记录帧间隔 P50、P95、P99，区分提交与实际显示。
+
+## Windows 缩略图库
+
+可选 thumbnails 功能向宿主公开与 Gallery 共用的有界批次采样、真实帧时间戳、物理像素分页布局及 GPU 投影和纹理绘制。
+宿主复用自己的 Device、Queue，负责异步调度、取消过期批次和限制缓存。保持播放 API 与 Android 路径。

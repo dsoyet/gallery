@@ -1,0 +1,448 @@
+use std::ffi::{CString, c_char};
+use wgpu::*;
+#[repr(C)]
+#[derive(Default)]
+pub struct Picture {
+    pixels: *mut u8,
+    width: u32,
+    height: u32,
+    pub aspect: f32,
+    pub angle: f32,
+    pub times: [i64; 3],
+    pub mirror: i32,
+    pub projection: [f32; 2],
+    pub pts: i64,
+    pub eye: i32,
+    pub audio_origin: i64,
+    pub viewport: [u32; 2],
+    pub target: [u32; 2],
+    luma: [f32; 2],
+}
+// The FFmpeg allocation has a single owner and no references back into the decoder.
+unsafe impl Send for Picture {}
+impl Picture {
+    fn stride(&self) -> u32 {
+        self.width * if self.luma[0] > 0. { 1 } else { 4 }
+    }
+    fn bytes(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(self.pixels, self.stride() as usize * self.height as usize)
+        }
+    }
+}
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe { release_pixels(self.pixels) }
+    }
+}
+unsafe extern "C" {
+
+    fn extract(
+        path: *const c_char,
+        sample: i32,
+        count: i32,
+        frames: i32,
+        width: u32,
+        height: u32,
+        out: *mut Picture,
+    ) -> i32;
+    fn release_pixels(p: *mut u8);
+}
+
+/// Decode a bounded batch on a caller-owned worker. Drop obsolete results between batches.
+pub fn sample(
+    path: &std::path::Path,
+    start: usize,
+    frames: usize,
+    [w, h]: [u32; 2],
+) -> Vec<Option<Picture>> {
+    if start >= frames
+        || frames > crate::schedule::PREVIEWS
+        || w == 0
+        || h == 0
+        || w > 16384
+        || h > 16384
+    {
+        return vec![];
+    }
+    let count = if start == 0 {
+        1
+    } else {
+        crate::schedule::BATCH.min(frames - start)
+    };
+    let mut pics: [Picture; crate::schedule::BATCH] = Default::default();
+    let name = CString::new(format!("file:{}", path.display())).unwrap();
+    unsafe {
+        extract(
+            name.as_ptr(),
+            start as _,
+            count as _,
+            frames as _,
+            w,
+            h,
+            pics.as_mut_ptr(),
+        )
+    };
+    pics.into_iter()
+        .take(count)
+        .map(|p| (!p.pixels.is_null()).then_some(p))
+        .collect()
+}
+pub struct Tile {
+    pub pts: i64,
+    pub eye: i32,
+    pub audio_origin: i64,
+    group: BindGroup,
+    pub mirror: bool,
+    pub viewport: [u32; 2],
+    pub bytes: u64,
+    pub aspect: f32,
+    pub angle: f32,
+}
+
+// Inverse-map the viewport into source space. Both rotated extents must fit.
+use crate::crop;
+
+// Adjacent cells share integer edges even when the display is not divisible by n.
+pub fn cell_rect([w, h]: [u32; 2], n: usize, i: usize) -> ([u32; 2], [u32; 2]) {
+    let edge = |extent: u32, k: usize| (extent * k as u32 + n as u32 / 2) / n as u32;
+    let (col, row) = (i % n, i / n % n);
+    let (x, y) = (edge(w, col), edge(h, row));
+    (
+        [x, y],
+        [(edge(w, col + 1) - x).max(1), (edge(h, row + 1) - y).max(1)],
+    )
+}
+
+#[test]
+fn physical_cells() {
+    let screen = [2560, 1600];
+    assert_eq!(cell_rect(screen, 3, 0), ([0, 0], [853, 533]));
+    assert_eq!(cell_rect(screen, 3, 4), ([853, 533], [854, 534]));
+    assert_eq!(cell_rect(screen, 3, 8), ([1707, 1067], [853, 533]));
+}
+
+pub struct Renderer {
+    device: Device,
+    queue: Queue,
+    format: TextureFormat,
+    pipeline: RenderPipeline,
+    sampler: Sampler,
+    vertices: Buffer,
+    eye_source: Option<Texture>,
+}
+impl Renderer {
+    pub fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Self {
+        let shader = device.create_shader_module(include_wgsl!("gallery.wgsl"));
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            cache: None,
+            multiview: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Float32x2,3=>Float32x2],
+                }],
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let vertices = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 18 * 6 * 32,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            format,
+            pipeline,
+            sampler,
+            vertices,
+            eye_source: None,
+        }
+    }
+    /// Bind a host-rendered texture for the same grid pass as video.
+    pub fn tile(&self, view: &TextureView, viewport: [u32; 2]) -> Tile {
+        let group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        Tile {
+            group,
+            viewport,
+            pts: 0,
+            audio_origin: i64::MIN,
+            eye: 0,
+            mirror: false,
+            angle: 0.,
+            aspect: viewport[0] as f32 / viewport[1] as f32,
+            bytes: 4 * viewport[0] as u64 * viewport[1] as u64,
+        }
+    }
+    pub fn upload(&mut self, p: &Picture) -> Tile {
+        assert!(!p.pixels.is_null());
+        let size = Extent3d {
+            width: p.width,
+            height: p.height,
+            depth_or_array_layers: 1,
+        };
+        let format = if p.luma[0] > 0. {
+            TextureFormat::R8Unorm
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        // Queue writes are ordered after the previous projection submission.
+        let texture = self
+            .eye_source
+            .take()
+            .filter(|t| p.eye != 0 && t.size() == size && t.format() == format)
+            .unwrap_or_else(|| {
+                self.device.create_texture(&TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            });
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            p.bytes(),
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(p.stride()),
+                rows_per_image: None,
+            },
+            size,
+        );
+        let view = texture.create_view(&Default::default());
+        let bind = |view: &TextureView| {
+            self.device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let mut group = bind(&view);
+        if p.eye != 0 {
+            let [width, height] = p.target;
+            let target = self
+                .device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: self.format,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            let [x, y] = p.projection;
+            let [kr, kb] = p.luma;
+            let vertex = |u: f32, v: f32| {
+                let [a, b] = if p.angle == 0. {
+                    crop(
+                        16. / 9.,
+                        0.,
+                        p.viewport[0] as f32 / p.viewport[1] as f32,
+                        u - 0.5,
+                        v - 0.5,
+                    )
+                } else {
+                    [u, v]
+                };
+                [2. * u - 1., 1. - 2. * v, a, b, x, y, kr, kb]
+            };
+            let vertices = [vertex(0., 0.), vertex(2., 0.), vertex(0., 2.)];
+            self.queue
+                .write_buffer(&self.vertices, 0, bytemuck::cast_slice(&vertices));
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            #[cfg(feature = "bench")]
+            let timer = self
+                .device
+                .features()
+                .contains(Features::TIMESTAMP_QUERY)
+                .then(|| {
+                    self.device.create_query_set(&QuerySetDescriptor {
+                        label: None,
+                        ty: QueryType::Timestamp,
+                        count: 2,
+                    })
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    #[cfg(feature = "bench")]
+                    timestamp_writes: timer.as_ref().map(|query_set| RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Color::BLACK),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            #[cfg(feature = "bench")]
+            let readback = timer.map(|timer| {
+                let buffer = |usage| {
+                    self.device.create_buffer(&BufferDescriptor {
+                        label: None,
+                        size: 16,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let resolve = buffer(BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
+                let read = buffer(BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+                encoder.resolve_query_set(&timer, 0..2, &resolve, 0);
+                encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
+                read
+            });
+            self.queue.submit([encoder.finish()]);
+            #[cfg(feature = "bench")]
+            if let Some(read) = readback {
+                let data = read.clone();
+                let period = self.queue.get_timestamp_period();
+                read.slice(..).map_async(MapMode::Read, move |result| {
+                    if result.is_ok() {
+                        let view = data.slice(..).get_mapped_range();
+                        let times: &[u64] = bytemuck::cast_slice(&view);
+                        eprintln!(
+                            "projection_ns={}",
+                            times[1].saturating_sub(times[0]) as f32 * period
+                        );
+                    }
+                });
+            }
+            group = bind(&target);
+            self.eye_source = Some(texture);
+        }
+        #[cfg(feature = "bench")]
+        eprintln!(
+            "tex={}x{} upload_bytes={} vr={}",
+            p.target[0],
+            p.target[1],
+            p.bytes().len(),
+            p.eye
+        );
+        Tile {
+            pts: p.pts,
+            eye: p.eye,
+            audio_origin: p.audio_origin,
+            group,
+            mirror: p.mirror != 0,
+            viewport: p.viewport,
+            bytes: 4 * u64::from(p.target[0]) * u64::from(p.target[1]),
+            aspect: if p.projection[0] > 0. {
+                16. / 9.
+            } else {
+                p.aspect
+            },
+            angle: p.angle,
+        }
+    }
+    pub fn draw<'a>(
+        &self,
+        pass: &mut RenderPass<'_>,
+        screen: [u32; 2],
+        n: usize,
+        position: f32,
+        tiles: impl Iterator<Item = (usize, &'a Tile)>,
+    ) {
+        let mut vertices = Vec::with_capacity(108);
+        {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+
+            for (i, t) in tiles {
+                let page = (i / (n * n)) as f32 - position;
+                let ([left, top], [w, h]) = cell_rect(screen, n, i);
+                let cell = w as f32 / h as f32;
+                let aspect = if t.eye != 0 && t.angle == 0. {
+                    t.viewport[0] as f32 / t.viewport[1] as f32
+                } else {
+                    t.aspect
+                };
+                let start = vertices.len() as u32;
+                for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
+                    let dx = if t.mirror { 0.5 - u } else { u - 0.5 };
+                    let [s, b] = crop(aspect, t.angle, cell, dx, v - 0.5);
+                    let x = (left as f32 + u * w as f32) / screen[0] as f32;
+                    let y = (top as f32 + v * h as f32) / screen[1] as f32 + page;
+                    vertices.push([2. * x - 1., 1. - 2. * y, s, b, 0., 0., 0., 0.]);
+                }
+                pass.set_bind_group(0, &t.group, &[]);
+                pass.draw(start..start + 6, 0..1);
+            }
+        }
+        if !vertices.is_empty() {
+            self.queue
+                .write_buffer(&self.vertices, 0, bytemuck::cast_slice(&vertices));
+        }
+    }
+}
+#[test]
+fn centered_cover() {
+    assert_eq!(crop(2., 0., 1., -0.5, 0.5), [0.25, 1.]);
+    assert_eq!(crop(1., 0., 2., 0.5, 0.5), [1., 0.75]);
+    let [u, v] = crop(2., 90., 1., 0.5, 0.5);
+    assert!((u - 0.25).abs() < 1e-5 && (v - 1.).abs() < 1e-5);
+}
