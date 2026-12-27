@@ -400,6 +400,6 @@ For GLES layer timestamps run `pwsh -File android/present.ps1` during motion.
 ## Host thumbnails
 
 Enable `thumbnails` without `app`. Run `thumbnails::sample` on bounded workers using
-`schedule::plan` batch indices. Drop stale results before `Renderer::upload`.
+`schedule::plan` batch indices and an optional AtomicBool cancellation flag. Drop stale results before `Renderer::upload`.
 Use one Renderer per host device and call draw once per submission. Pass the
 displayed Tile's pts and optional audio origin (MIN means absent) to Start::Frame.

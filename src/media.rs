@@ -1,5 +1,4 @@
 use std::{
-    ffi::{CString, c_char},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -18,7 +17,7 @@ pub enum Event {
 pub use gallery::thumbnails::Picture;
 unsafe extern "C" {
     fn quiet();
-    fn video_header(path: *const c_char) -> i32;
+
 }
 pub fn scan(
     dir: PathBuf,
@@ -53,8 +52,7 @@ pub fn scan(
                     {
                         continue;
                     }
-                    const VIDEO: &str = "mp4 m4v mov qt mkv webm avi divx flv f4v mpg mpeg mpeg2 mpe m2v m1v vob vro ts mts m2ts m2t trp wmv asf 3gp 3g2 3gpp ogv ogm ogg rm rmvb mxf dv h264 264 avc hevc h265 265 av1 ivf y4m nut nsv wtv dvr-ms mjpeg mjpg amv mod tod bink bik smk gxf mxg";
-                    let known = VIDEO.split_ascii_whitespace().any(|e| e == ext);
+                    let known = gallery::thumbnails::video_extension(&ext);
                     if !known
                         && matches!(
                             ext.as_str(),
@@ -63,7 +61,7 @@ pub fn scan(
                     {
                         continue;
                     }
-                    if known || unsafe { video_header(local_url(&path).as_ptr()) != 0 } {
+                    if known || gallery::thumbnails::video_header(&path) {
                         files.push(path);
                     }
                 }
@@ -79,9 +77,6 @@ pub fn scan(
             }
         }
     });
-}
-pub fn local_url(path: &std::path::Path) -> CString {
-    CString::new(format!("file:{}", path.display())).unwrap()
 }
 fn workers(
     files: Arc<Vec<PathBuf>>,
@@ -100,7 +95,7 @@ fn workers(
                     break;
                 };
                 let path = &files[key.0];
-                let pics = gallery::thumbnails::sample(path, key.1, frames, [width, height]);
+                let pics = gallery::thumbnails::sample(path, key.1, frames, [width, height], None);
                 if pics.iter().any(Option::is_none) {
                     eprintln!("Cannot extract frame from {}", path.display());
                 }

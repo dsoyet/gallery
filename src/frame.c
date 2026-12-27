@@ -23,7 +23,12 @@ static int deny_open(AVFormatContext *s, AVIOContext **p, const char *url, int f
                      AVDictionary **options) {
     return AVERROR(EACCES);
 }
-static int expired(void *opaque) { return av_gettime_relative() > *(int64_t *)opaque; }
+typedef struct { int64_t end; const void *stop; } Deadline;
+extern int gallery_cancelled(const void *stop);
+static int expired(void *opaque) {
+    Deadline *d = opaque;
+    return (d->stop && gallery_cancelled(d->stop)) || av_gettime_relative() > d->end;
+}
 void quiet(void) { av_log_set_level(AV_LOG_QUIET); }
 void release_pixels(void *p) { av_free(p); }
 
@@ -51,8 +56,9 @@ int video_header(const char *path) {
               "yuv4mpegpipe,wtv,gxf,bink,smk,roq,nuv,pva,vivo,film_cpk,4xm,amv,vc1");
 }
 
-int extract(const char *path, int first, int count, int frames, unsigned width, unsigned height, Picture *out) {
-    int64_t start = av_gettime_relative(), deadline = start + 5000000;
+int extract(const char *path, int first, int count, int frames, unsigned width, unsigned height, Picture *out, const void *stop) {
+    int64_t start = av_gettime_relative();
+    Deadline deadline = {start + 5000000, stop};
     AVFormatContext *fmt = avformat_alloc_context();
     AVIOContext *io = NULL;
     AVCodecContext *ctx = NULL;
@@ -100,6 +106,7 @@ int extract(const char *path, int first, int count, int frames, unsigned width, 
     if (duration <= 0 && fmt->duration > 0)
         duration = av_rescale_q(fmt->duration, AV_TIME_BASE_Q, stream->time_base);
     for (int sample = first; sample < first + count; ++sample, ++out) {
+        if (expired(&deadline)) break;
         if (sample != first) {
             avcodec_flush_buffers(ctx);
             av_frame_unref(frame);

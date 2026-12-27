@@ -24,6 +24,9 @@ impl Picture {
     fn stride(&self) -> u32 {
         self.width * if self.luma[0] > 0. { 1 } else { 4 }
     }
+    pub fn upload_bytes(&self) -> u64 {
+        u64::from(self.stride()) * u64::from(self.height)
+    }
     fn bytes(&self) -> &[u8] {
         unsafe {
             std::slice::from_raw_parts(self.pixels, self.stride() as usize * self.height as usize)
@@ -35,7 +38,25 @@ impl Drop for Picture {
         unsafe { release_pixels(self.pixels) }
     }
 }
+use std::sync::atomic::{AtomicBool, Ordering};
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gallery_cancelled(flag: *const AtomicBool) -> i32 {
+    // extract is synchronous, including the AVIO interrupt handler.
+    unsafe { (*flag).load(Ordering::Relaxed) as i32 }
+}
+/// Classify a lowercase suffix without doing IO.
+pub fn video_extension(ext: &str) -> bool {
+    const VIDEO: &str = "mp4 m4v mov qt mkv webm avi divx flv f4v mpg mpeg mpeg2 mpe m2v m1v vob vro ts mts m2ts m2t trp wmv asf 3gp 3g2 3gpp ogv ogm ogg rm rmvb mxf dv h264 264 avc hevc h265 265 av1 ivf y4m nut nsv wtv dvr-ms mjpeg mjpg amv mod tod bink bik smk gxf mxg";
+    VIDEO.split_ascii_whitespace().any(|e| e == ext)
+}
+/// Probe at most 8 KiB for a video container on a worker.
+pub fn video_header(path: &std::path::Path) -> bool {
+    CString::new(format!("file:{}", path.display()))
+        .is_ok_and(|name| unsafe { probe(name.as_ptr()) != 0 })
+}
 unsafe extern "C" {
+    #[link_name = "video_header"]
+    fn probe(path: *const c_char) -> i32;
 
     fn extract(
         path: *const c_char,
@@ -45,6 +66,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         out: *mut Picture,
+        cancel: *const AtomicBool,
     ) -> i32;
     fn release_pixels(p: *mut u8);
 }
@@ -55,8 +77,10 @@ pub fn sample(
     start: usize,
     frames: usize,
     [w, h]: [u32; 2],
+    cancel: Option<&AtomicBool>,
 ) -> Vec<Option<Picture>> {
-    if start >= frames
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        || start >= frames
         || frames > crate::schedule::PREVIEWS
         || w == 0
         || h == 0
@@ -71,7 +95,9 @@ pub fn sample(
         crate::schedule::BATCH.min(frames - start)
     };
     let mut pics: [Picture; crate::schedule::BATCH] = Default::default();
-    let name = CString::new(format!("file:{}", path.display())).unwrap();
+    let Ok(name) = CString::new(format!("file:{}", path.display())) else {
+        return vec![];
+    };
     unsafe {
         extract(
             name.as_ptr(),
@@ -81,6 +107,7 @@ pub fn sample(
             w,
             h,
             pics.as_mut_ptr(),
+            cancel.map_or(std::ptr::null(), std::ptr::from_ref),
         )
     };
     pics.into_iter()
@@ -445,4 +472,19 @@ fn centered_cover() {
     assert_eq!(crop(1., 0., 2., 0.5, 0.5), [1., 0.75]);
     let [u, v] = crop(2., 90., 1., 0.5, 0.5);
     assert!((u - 0.25).abs() < 1e-5 && (v - 1.).abs() < 1e-5);
+}
+
+#[test]
+fn cancelled_batch_never_opens_input() {
+    let stop = AtomicBool::new(true);
+    assert!(
+        sample(
+            std::path::Path::new("unused"),
+            1,
+            10,
+            [100, 100],
+            Some(&stop)
+        )
+        .is_empty()
+    );
 }
