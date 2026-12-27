@@ -132,8 +132,8 @@ public class Gallery extends Activity implements GLSurfaceView.Renderer {
         io.setCorePoolSize(workers);
         if (tablet && bench && getIntent().getIntExtra("grid", 2) == 3)
             columns = 3;
-        setRequestedOrientation(tablet ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                                       : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        setRequestedOrientation(tablet ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                       : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         fling = new OverScroller(this);
         animated = getIntent().getBooleanExtra("animated", !bench);
         view = new GLSurfaceView(this);
@@ -912,8 +912,8 @@ public class Gallery extends Activity implements GLSurfaceView.Renderer {
                     + " cache=" + cache.size());
         load();
         if (!tablet)
-            setRequestedOrientation(index < 0 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                          : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            setRequestedOrientation(index < 0 ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                          : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
     }
     final Runnable chooseFolder = () -> {
         if (active && velocity != null && !multi && !moved && selected < 0) {
