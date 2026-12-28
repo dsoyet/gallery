@@ -147,6 +147,7 @@ fn physical_cells() {
     assert_eq!(cell_rect(screen, 3, 0), ([0, 0], [853, 533]));
     assert_eq!(cell_rect(screen, 3, 4), ([853, 533], [854, 534]));
     assert_eq!(cell_rect(screen, 3, 8), ([1707, 1067], [853, 533]));
+    assert_eq!(cell_rect(screen, 4, 31), ([1920, 1200], [640, 400]));
 }
 
 pub struct Renderer {
@@ -193,7 +194,7 @@ impl Renderer {
         });
         let vertices = device.create_buffer(&BufferDescriptor {
             label: None,
-            size: 18 * 6 * 32,
+            size: 2 * 16 * 6 * 32,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -434,7 +435,7 @@ impl Renderer {
         position: f32,
         tiles: impl Iterator<Item = (usize, &'a Tile)>,
     ) {
-        let mut vertices = Vec::with_capacity(108);
+        let mut vertices = Vec::with_capacity(2 * n * n * 6);
         {
             pass.set_pipeline(&self.pipeline);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
