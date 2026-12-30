@@ -82,6 +82,10 @@ pub enum DecoderErrorKind {
     Vulkan,
     Read,
     ThumbnailTimeout,
+    Cancelled,
+    Seek,
+    EndOfStream,
+    Decode,
 }
 
 impl DecoderErrorKind {
@@ -89,6 +93,10 @@ impl DecoderErrorKind {
         match self {
             Self::Init => "Decoder initialization failed",
             Self::ThumbnailTimeout => "Thumbnail timed out",
+            Self::Cancelled => "Thumbnail cancelled",
+            Self::Seek => "No usable sample in this interval",
+            Self::EndOfStream => "Video ended before the requested sample",
+            Self::Decode => "Video decoding failed",
             Self::Unsupported => "Unsupported video format",
             Self::Resources => "Insufficient decoder resources",
             Self::Busy => "Decoder busy",

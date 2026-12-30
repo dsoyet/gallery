@@ -139,8 +139,14 @@ void input_close(Input *input) {
 
 bool input_seek(Input *input, int64_t position) {
     Packets *p = input->packets;
-    if (!p)
-        return AMediaExtractor_seekTo(input->extractor, position, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC) == AMEDIA_OK;
+    if (!p) {
+        media_status_t status = AMediaExtractor_seekTo(input->extractor, position,
+                                                       AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+#if XR_STARTUP_TEST
+        input->seek_status = status;
+#endif
+        return status == AMEDIA_OK;
+    }
     pthread_mutex_lock(&p->mutex);
     clear(p);
     p->seek = position;
@@ -214,6 +220,12 @@ bool input_feed(Input *input, AMediaCodec *codec, int limit, bool *eos, bool *qu
                                                          *eos ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
         if (input->codec_error != AMEDIA_OK)
             return false;
+#if XR_STARTUP_TEST
+        if (!*eos) {
+            if (!input->packets_queued++) input->first_pts = pts;
+            input->last_pts = pts;
+        }
+#endif
         if (queued) *queued = true;
         if (!p && !*eos) AMediaExtractor_advance(ex);
     }

@@ -1,4 +1,4 @@
-//! One record per sample. No source path or platform ABI is serialized.
+//! One record per sample. A folder may include bounded dependency metadata.
 use super::{Encoding, Key, Sample, storage::Entry};
 use std::io;
 
@@ -7,6 +7,15 @@ pub(super) const HEADER: usize = 80;
 const VIDEO: u32 = 1;
 const MIRROR: u32 = 2;
 const ZSTD: u32 = 4;
+const FOLDER: u32 = 8;
+const MAX_MANIFEST: usize = 8192;
+
+pub(super) fn pending_bytes(sample: &Sample) -> u64 {
+    (HEADER
+        + sample.pixels.len()
+        + sample.manifest.len()
+        + if sample.manifest.is_empty() { 0 } else { 2 }) as u64
+}
 
 fn length([w, h]: [u32; 2], [x, y]: [u32; 2]) -> Option<usize> {
     let bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
@@ -16,6 +25,8 @@ fn length([w, h]: [u32; 2], [x, y]: [u32; 2]) -> Option<usize> {
 
 pub(super) fn valid(key: &Key, sample: &Sample) -> bool {
     length(sample.extent, key.extent) == Some(sample.pixels.len())
+        && sample.manifest.len() <= MAX_MANIFEST
+        && (!sample.video || sample.manifest.is_empty())
 }
 
 // Bind the requested size and source digest to the actual PTS and payload.
@@ -30,6 +41,12 @@ fn checksum(id: [u8; 16], [w, h]: [u32; 2], data: &[u8]) -> [u8; 16] {
 
 pub(super) fn encode(key: &Key, s: &Sample, encoding: Encoding) -> io::Result<Vec<u8>> {
     let mut flags = (u32::from(s.video) * VIDEO) | (u32::from(s.mirror) * MIRROR);
+    if !s.manifest.is_empty() {
+        if s.manifest.len() > MAX_MANIFEST || s.video {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        flags |= FOLDER;
+    }
     let compressed = if encoding == Encoding::Zstd {
         Some(zstd::bulk::compress(&s.pixels, 1)?)
     } else {
@@ -56,6 +73,10 @@ pub(super) fn encode(key: &Key, s: &Sample, encoding: Encoding) -> io::Result<Ve
         data.extend_from_slice(&v.to_le_bytes());
     }
     debug_assert_eq!(data.len(), HEADER);
+    if !s.manifest.is_empty() {
+        data.extend_from_slice(&(s.manifest.len() as u16).to_le_bytes());
+        data.extend_from_slice(&s.manifest);
+    }
     data.extend_from_slice(payload);
     let sum = checksum(key.id, key.extent, &data[16..]);
     data[..16].copy_from_slice(&sum);
@@ -72,6 +93,15 @@ pub(super) fn decode(entry: &Entry, data: &[u8]) -> Option<Sample> {
     let extent = [u32_at(72), u32_at(76)];
     let bytes = length(extent, entry.extent)?;
     let flags = u32_at(44);
+    let (manifest, body) = if flags & FOLDER != 0 {
+        let n = u16::from_le_bytes(body.get(..2)?.try_into().ok()?) as usize;
+        if !(1..=MAX_MANIFEST).contains(&n) || flags & VIDEO != 0 {
+            return None;
+        }
+        (body.get(2..2 + n)?.to_vec(), body.get(2 + n..)?)
+    } else {
+        (Vec::new(), body)
+    };
     let pixels = if flags & ZSTD != 0 {
         zstd::bulk::decompress(body, bytes).ok()?
     } else {
@@ -81,6 +111,7 @@ pub(super) fn decode(entry: &Entry, data: &[u8]) -> Option<Sample> {
         return None;
     }
     Some(Sample {
+        manifest,
         pixels,
         extent,
         pts: i64::from_le_bytes(data[24..32].try_into().unwrap()),

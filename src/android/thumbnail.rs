@@ -27,6 +27,12 @@ unsafe extern "C" {
     fn xr_decoder_bytes() -> u64;
     #[cfg(feature = "xr-startup-test")]
     fn xr_thumbnail_trace(stage: u32, value: u64);
+    #[cfg(feature = "xr-startup-test")]
+    fn xr_thumbnail_request(video: *mut c_void, slot: u32, lo: i64, hi: i64, target: i64);
+    #[cfg(feature = "xr-startup-test")]
+    fn xr_thumbnail_result(video: *mut c_void, status: i32);
+    #[cfg(feature = "xr-startup-test")]
+    fn xr_thumbnail_gpu(slot: u32, ok: bool);
     fn xr_thumbnail_open(
         device: vk::Device,
         family: u32,
@@ -40,7 +46,9 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn xr_thumbnail_target(video: *mut c_void, target: vk::ImageView) -> i32;
     fn xr_thumbnail_draw(video: *mut c_void, cmd: vk::CommandBuffer, eye: i32);
-    fn xr_thumbnail_segment(video: *mut c_void, lower_us: i64);
+    fn xr_thumbnail_origin(video: *mut c_void) -> i64;
+    fn xr_thumbnail_segment(video: *mut c_void, lower_us: i64, upper_us: i64);
+    fn xr_thumbnail_can_retry(video: *mut c_void) -> bool;
     fn xr_thumbnail_detach_input(video: *mut c_void);
 }
 
@@ -87,6 +95,20 @@ pub struct Picture {
     pub view: TextureView,
     pub pts_us: i64,
     _inflight: Inflight,
+}
+
+/// One result per requested slot, including any gaps in a partially readable file.
+pub type SlotResult = Result<Picture, DecoderErrorKind>;
+
+fn legacy(slots: Vec<SlotResult>) -> Result<Vec<Option<Picture>>> {
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Ok(pic) => Ok(Some(pic)),
+            Err(DecoderErrorKind::EndOfStream) => Ok(None),
+            Err(kind) => Err(kind.error().into()),
+        })
+        .collect()
 }
 
 struct Inflight {
@@ -262,6 +284,17 @@ impl Sampler {
         size: [u32; 2],
         cancel: &AtomicBool,
     ) -> Result<Vec<Option<Picture>>> {
+        legacy(self.sample_range_partial(path, range, frames, size, cancel)?)
+    }
+
+    pub fn sample_range_partial(
+        &self,
+        path: &Path,
+        range: std::ops::Range<usize>,
+        frames: usize,
+        size: [u32; 2],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<SlotResult>> {
         let file = File::open(path).context(DecoderErrorKind::Read.error())?;
         let bytes = file
             .metadata()
@@ -297,10 +330,19 @@ impl Sampler {
         size: [u32; 2],
         cancel: &Arc<AtomicBool>,
     ) -> Result<Vec<Option<Picture>>> {
+        legacy(self.sample_stream_range_partial(reader, range, frames, size, cancel)?)
+    }
+
+    pub fn sample_stream_range_partial(
+        &self,
+        reader: Arc<dyn super::ReadAt>,
+        range: std::ops::Range<usize>,
+        frames: usize,
+        size: [u32; 2],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<SlotResult>> {
         let source = super::stream::Source::new(reader, cancel.clone(), Default::default())?;
-        let result = self.decode((-1, 0, Some(&source)), range, frames, size, cancel);
-        ensure!(!source.failed(), DecoderErrorKind::Read.error());
-        result
+        self.decode((-1, 0, Some(&source)), range, frames, size, cancel)
     }
 
     fn decode(
@@ -310,16 +352,22 @@ impl Sampler {
         frames: usize,
         [width, height]: [u32; 2],
         cancel: &AtomicBool,
-    ) -> Result<Vec<Option<Picture>>> {
-        ensure!(!self.stopped(cancel), "Cancelled");
+    ) -> Result<Vec<SlotResult>> {
+        ensure!(!self.stopped(cancel), DecoderErrorKind::Cancelled.error());
         #[cfg(feature = "xr-startup-test")]
         let queued = Instant::now();
-        let _slot = reserve_decoder(|| self.stopped(cancel))?;
+        let _slot = reserve_decoder(|| self.stopped(cancel)).map_err(|e| {
+            if self.stopped(cancel) {
+                DecoderErrorKind::Cancelled.error().into()
+            } else {
+                e
+            }
+        })?;
         #[cfg(feature = "xr-startup-test")]
         unsafe {
             xr_thumbnail_trace(0, queued.elapsed().as_micros() as u64)
         };
-        ensure!(!self.stopped(cancel), "Cancelled");
+        ensure!(!self.stopped(cancel), DecoderErrorKind::Cancelled.error());
         let limit = self.device.limits().max_texture_dimension_2d;
         ensure!(
             !range.is_empty()
@@ -331,6 +379,8 @@ impl Sampler {
             "Invalid thumbnail request"
         );
         let (device, family) = vulkan(&self.device).context(DecoderErrorKind::Vulkan.error())?;
+        // Bound all work after acquiring the slot, including setup and GPU waits.
+        let batch_deadline = Instant::now() + Duration::from_secs(8);
         let mut duration = 0;
         let mut rejected = DecoderError::default();
         let native = NonNull::new(unsafe {
@@ -346,41 +396,149 @@ impl Sampler {
                 &mut rejected,
             )
         })
-        .ok_or_else(|| rejected.or_message("Thumbnail decoder unavailable"))?;
+        .ok_or_else(|| {
+            if self.stopped(cancel) {
+                DecoderErrorKind::Cancelled.error().into()
+            } else if source.is_some_and(|s| s.failed()) {
+                DecoderErrorKind::Read.error().into()
+            } else {
+                rejected.or_message("Thumbnail decoder unavailable")
+            }
+        })?;
         let mut decoder = Some(Decoder {
             native,
             target: None,
             retiring: false,
         });
         let mut pictures = Vec::with_capacity(range.len());
+        let segmented = self.segment_sync && frames > 1 && duration > 0;
+        let origin = if segmented {
+            unsafe { xr_thumbnail_origin(native.as_ptr()) }.max(0)
+        } else {
+            0
+        };
         for index in range {
-            if index > 0 && duration <= 0 {
-                pictures.push(None);
+            if self.stopped(cancel) || decoder.is_none() {
+                pictures.push(Err(DecoderErrorKind::Cancelled));
                 continue;
             }
-            let mut seek = sample_us(duration, index, frames);
-            if self.segment_sync && frames > 1 && duration > 0 {
-                let lower = (i128::from(duration) * index as i128 / frames as i128) as i64;
-                unsafe { xr_thumbnail_segment(native.as_ptr(), lower) };
+            if source.is_some_and(|s| s.failed()) {
+                pictures.push(Err(DecoderErrorKind::Read));
+                continue;
             }
-            let mut pts = 0;
-            let deadline = Instant::now() + Duration::from_secs(4);
+            if index > 0 && duration <= 0 {
+                pictures.push(Err(DecoderErrorKind::EndOfStream));
+                continue;
+            }
+            if Instant::now() >= batch_deadline {
+                pictures.push(Err(DecoderErrorKind::ThumbnailTimeout));
+                continue;
+            }
+            let bounds = crate::quest_seek::interval(origin, duration, index, frames);
+            if segmented {
+                if bounds.is_empty() {
+                    pictures.push(Err(DecoderErrorKind::Seek));
+                    continue;
+                }
+                unsafe { xr_thumbnail_segment(native.as_ptr(), bounds.start, bounds.end) };
+            }
+            let target = origin.saturating_add(sample_us(duration, index, frames));
+            let mut retried = false;
             let picture = loop {
-                ensure!(!self.stopped(cancel), "Cancelled");
-                if Instant::now() >= deadline {
-                    rejected.kind = DecoderErrorKind::ThumbnailTimeout;
-                    return Err(rejected.or_message("Thumbnail decode timeout"));
+                let mut seek = target;
+                #[cfg(feature = "xr-startup-test")]
+                unsafe {
+                    xr_thumbnail_request(
+                        native.as_ptr(),
+                        index as u32,
+                        bounds.start,
+                        bounds.end,
+                        seek,
+                    );
                 }
-                match unsafe { xr_video_step(native.as_ptr(), -1, &mut seek, 0, &mut pts) } {
-                    0 => thread::sleep(Duration::from_millis(1)),
-                    1 => {
-                        break Some(self.render(&mut decoder, width, height, pts, cancel)?);
+                let mut pts = 0;
+                let allowance = if retried { 1 } else { 4 };
+                let deadline = batch_deadline.min(Instant::now() + Duration::from_secs(allowance));
+                let picture = loop {
+                    if self.stopped(cancel) {
+                        #[cfg(feature = "xr-startup-test")]
+                        unsafe {
+                            xr_thumbnail_result(native.as_ptr(), -3)
+                        };
+                        break Err(DecoderErrorKind::Cancelled);
                     }
-                    2 => break None,
-                    _ => bail!(unsafe { xr_video_error(native.as_ptr()) }),
+                    if Instant::now() >= deadline {
+                        #[cfg(feature = "xr-startup-test")]
+                        unsafe {
+                            xr_thumbnail_result(native.as_ptr(), -2)
+                        };
+                        break Err(DecoderErrorKind::ThumbnailTimeout);
+                    }
+                    let status =
+                        unsafe { xr_video_step(native.as_ptr(), -1, &mut seek, 0, &mut pts) };
+                    #[cfg(feature = "xr-startup-test")]
+                    if status != 0 {
+                        unsafe { xr_thumbnail_result(native.as_ptr(), status) };
+                    }
+                    match status {
+                        0 => thread::sleep(Duration::from_millis(1)),
+                        1 => {
+                            let rendered =
+                                self.render(&mut decoder, [width, height], pts, cancel, deadline);
+                            if rendered.is_err()
+                                && let Some(lease) = &mut decoder
+                            {
+                                // An unsubmitted frame has no outstanding GPU work.
+                                // A submitted timeout has already moved the lease.
+                                unsafe { xr_video_detach(lease.native.as_ptr()) };
+                                lease.target = None;
+                            }
+                            #[cfg(feature = "xr-startup-test")]
+                            unsafe {
+                                xr_thumbnail_gpu(index as u32, rendered.is_ok())
+                            };
+                            break rendered.map_err(|e| {
+                                if self.stopped(cancel) {
+                                    DecoderErrorKind::Cancelled
+                                } else {
+                                    e.downcast_ref::<DecoderError>()
+                                        .map_or(DecoderErrorKind::Vulkan, |e| e.kind)
+                                }
+                            });
+                        }
+                        2 => break Err(DecoderErrorKind::EndOfStream),
+                        _ => break Err(unsafe { xr_video_error(native.as_ptr()) }.kind),
+                    }
+                };
+                // A failed locator already exhausted its bounded probes. Only
+                // retry a real decode, once, on a different sync candidate.
+                if !retried
+                    && segmented
+                    && decoder.is_some()
+                    && matches!(
+                        picture,
+                        Err(DecoderErrorKind::Decode
+                            | DecoderErrorKind::Seek
+                            | DecoderErrorKind::ThumbnailTimeout
+                            | DecoderErrorKind::EndOfStream)
+                    )
+                    && !self.stopped(cancel)
+                    && !source.is_some_and(|s| s.failed())
+                    && Instant::now() < batch_deadline
+                    && unsafe { xr_thumbnail_can_retry(native.as_ptr()) }
+                {
+                    retried = true;
+                    continue;
                 }
+                break picture;
             };
-            pictures.push(picture);
+            pictures.push(if picture.is_err() && self.stopped(cancel) {
+                Err(DecoderErrorKind::Cancelled)
+            } else if picture.is_err() && source.is_some_and(|s| s.failed()) {
+                Err(DecoderErrorKind::Read)
+            } else {
+                picture
+            });
         }
         Ok(pictures)
     }
@@ -388,11 +546,16 @@ impl Sampler {
     fn render(
         &self,
         lease: &mut Option<Decoder>,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
         pts_us: i64,
         cancel: &AtomicBool,
+        deadline: Instant,
     ) -> Result<Picture> {
+        ensure!(!self.stopped(cancel), DecoderErrorKind::Cancelled.error());
+        ensure!(
+            Instant::now() < deadline,
+            DecoderErrorKind::ThumbnailTimeout.error()
+        );
         let srgb = TextureFormat::Rgba8UnormSrgb;
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("Video thumbnail"),
@@ -450,6 +613,11 @@ impl Sampler {
                 Ok(())
             })?;
         }
+        ensure!(!self.stopped(cancel), DecoderErrorKind::Cancelled.error());
+        ensure!(
+            Instant::now() < deadline,
+            DecoderErrorKind::ThumbnailTimeout.error()
+        );
         let (done, rx) = mpsc::channel();
         #[cfg(feature = "xr-startup-test")]
         let queued = Instant::now();
@@ -459,9 +627,9 @@ impl Sampler {
         });
         // Cancellation can race with submit. Withdraw only unsubmitted work.
         // Once submitted, always wait for the fence before releasing the AHB.
-        let deadline = Instant::now() + Duration::from_secs(4);
         let index = loop {
-            match rx.recv_timeout(Duration::from_millis(5)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(5))) {
                 Ok(result) => break result.context(DecoderErrorKind::Vulkan.error())?,
                 Err(mpsc::RecvTimeoutError::Timeout)
                     if !self.stopped(cancel) && Instant::now() < deadline => {}
@@ -482,10 +650,20 @@ impl Sampler {
         unsafe {
             xr_thumbnail_trace(1, queued.elapsed().as_micros() as u64)
         };
-        if let Err(e) = self.device.poll(PollType::Wait {
-            submission_index: Some(index),
-            timeout: Some(Duration::from_secs(2)),
-        }) {
+        // Check for preemption between short waits. A timed-out or cancelled
+        // submission still owns its decoder and AHB until GPU completion.
+        let until = deadline.min(Instant::now() + Duration::from_secs(2));
+        let completion = loop {
+            let remaining = until.saturating_duration_since(Instant::now());
+            match self.device.poll(PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(remaining.min(Duration::from_millis(20))),
+            }) {
+                Err(PollError::Timeout) if !self.stopped(cancel) && Instant::now() < until => {}
+                result => break result,
+            }
+        };
+        if let Err(e) = completion {
             RETIRING.store(true, Ordering::Release);
             unsafe { xr_thumbnail_detach_input(video) };
             decoder.retiring = true;

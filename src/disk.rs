@@ -18,6 +18,7 @@ use std::{
 mod compare;
 pub use compare::{Comparison, Trial};
 mod format;
+pub mod retry;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -126,6 +127,20 @@ impl Key {
         (meta.is_file() && key.valid()).then_some(key)
     }
 
+    /// Digest for dependency manifests. The extent is stored separately.
+    pub fn identity(&self) -> [u8; 16] {
+        self.id
+    }
+
+    /// Recover a previously validated cover address for deferred publication.
+    pub fn from_identity(id: [u8; 16], extent: [u32; 2]) -> Self {
+        Self {
+            id,
+            extent,
+            dynamic: false,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.id != [0; 16]
     }
@@ -142,6 +157,8 @@ impl Key {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Sample {
+    /// Optional versioned folder dependencies. Only final composites carry this.
+    pub manifest: Vec<u8>,
     pub pixels: Vec<u8>,
     /// Actual dimensions of the packed RGBA8 buffer, including larger hits.
     pub extent: [u32; 2],
@@ -336,7 +353,7 @@ impl Cache {
 
     fn enqueue(&self, key: Key, sample: Sample, claim: Option<File>) {
         let mut p = self.shared.pending.lock().unwrap();
-        let bytes = sample.pixels.len() as u64 + format::HEADER as u64;
+        let bytes = format::pending_bytes(&sample);
         // Leave capacity for visible covers when background samples pile up.
         if !key.valid()
             || !format::valid(&key, &sample)
@@ -457,20 +474,22 @@ impl Shared {
             return Ok(false);
         }
         let start = Instant::now();
-        let (entry, created) = storage::write(&self.root, &key, &data)?;
+        let Some((entry, previous)) =
+            storage::write(&self.root, &key, &data, !sample.manifest.is_empty())?
+        else {
+            return Ok(false);
+        };
         let written = start.elapsed();
-        if created {
-            self.update(|s| {
-                s.writes += 1;
-                s.entries += 1;
-                s.bytes += entry.bytes;
-                s.written_bytes += entry.bytes;
-                s.raw_bytes += sample.pixels.len() as u64;
-                s.write_us += written.as_micros() as u64;
-                s.encode_us += encoded.as_micros() as u64;
-            });
-        }
-        Ok(created)
+        self.update(|s| {
+            s.writes += 1;
+            s.entries += u64::from(previous.is_none());
+            s.bytes = s.bytes.saturating_sub(previous.unwrap_or(0)) + entry.bytes;
+            s.written_bytes += entry.bytes;
+            s.raw_bytes += sample.pixels.len() as u64;
+            s.write_us += written.as_micros() as u64;
+            s.encode_us += encoded.as_micros() as u64;
+        });
+        Ok(true)
     }
 }
 
@@ -501,7 +520,7 @@ fn run(shared: &Shared, rx: mpsc::Receiver<Request>, initial: u64, encoding: Enc
             Request::Write(key, sample, _claim) => {
                 let result = shared.persist(&mut budget, key, &sample, encoding);
                 let mut pending = shared.pending.lock().unwrap();
-                pending.stats.pending -= sample.pixels.len() as u64 + format::HEADER as u64;
+                pending.stats.pending -= format::pending_bytes(&sample);
                 pending.keys.remove(&key);
                 match result {
                     Ok(true) => {}

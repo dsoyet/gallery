@@ -13,6 +13,11 @@ typedef struct {
     AMediaExtractor *extractor;
     Packets *packets;
     int32_t codec_error;
+#if XR_STARTUP_TEST
+    int32_t seek_status;
+    unsigned packets_queued;
+    int64_t first_pts, last_pts;
+#endif
 } Input;
 
 bool input_open(Input *input, int fd, int64_t bytes, AMediaDataSource *source);

@@ -7,7 +7,7 @@ mod windows_cache;
 #[cfg(windows)]
 pub(crate) use windows_cache::playing;
 #[cfg(windows)]
-pub use windows_cache::{Image, Save, clear_cache, finish_cache, image};
+pub use windows_cache::{Image, Save, cache, clear_cache, finish_cache, image};
 
 #[cfg(windows)]
 use std::ffi::{CString, c_char};

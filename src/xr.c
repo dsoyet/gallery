@@ -16,16 +16,21 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "GalleryXR", __VA_ARGS__)
 #if XR_STARTUP_TEST
 #define STARTUP(stage) LOG("M27 %s" stage, v->thumbnail ? "thumb " : "")
+#define THUMB_STAGE(name) do { if (v->thumbnail) v->stage = name; } while (0)
 void xr_thumbnail_trace(unsigned stage, uint64_t value) {
     LOG("M27 thumb %s=%llu", stage == 0 ? "lock_us" : stage == 1 ? "submit_us" : "gpu_us",
         (unsigned long long)value);
 }
 #else
 #define STARTUP(stage) ((void)0)
+#define THUMB_STAGE(name) ((void)0)
 #endif
 // Mirrors DecoderError and DecoderErrorKind in android.rs. Keep unknown
 // codec failures distinct from explicit unsupported-format reports.
-enum { DEC_INIT, DEC_UNSUPPORTED, DEC_RESOURCES, DEC_BUSY, DEC_AHB, DEC_VULKAN, DEC_READ };
+enum {
+    DEC_INIT, DEC_UNSUPPORTED, DEC_RESOURCES, DEC_BUSY, DEC_AHB, DEC_VULKAN, DEC_READ,
+    DEC_THUMB_TIMEOUT, DEC_CANCELLED, DEC_SEEK, DEC_END, DEC_DECODE
+};
 typedef struct {
     int32_t kind, width, height, status;
     bool configure;
@@ -97,7 +102,7 @@ typedef struct {
     pthread_cond_t changed;
     bool started, stop, scrubbing, preview;
     Audio *audio;
-    int64_t target, deadline_ns;
+    int64_t target, deadline_ns, max_deadline_ns;
     unsigned generation, produced;
     Picture ready;
     bool done, failed;
@@ -143,8 +148,14 @@ typedef struct {
     AImageReader *reader;
     bool thumbnail, trace, started, queued, eos, waiting, drained, paused, format_changed;
     ssize_t output;
-    int64_t waiting_pts, output_pts, seek_floor, segment;
+    int64_t waiting_pts, output_pts, seek_floor, segment, segment_end, previous_sync;
+    unsigned segment_frames;
     unsigned frames, decoded, dropped, preroll;
+#if XR_STARTUP_TEST
+    unsigned sample_slot, decoded_before;
+    int64_t sample_begin, first_output, first_output_ns;
+    const char *stage;
+#endif
     int64_t seek_ns, key_ns;
     // Only XR touches the imported image, presentation state and diagnostics.
     int64_t pts, clock, input_ns, last_draw, last_predicted;
@@ -610,9 +621,51 @@ Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     return video_open(device, family, w, h, fd, bytes, source, duration, rejected, true);
 }
 
-void xr_thumbnail_segment(Video *v, int64_t lower_us) {
-    v->segment = lower_us;
+int64_t xr_thumbnail_origin(Video *v) {
+    return AMediaExtractor_getSampleTime(v->input.extractor);
 }
+
+void xr_thumbnail_segment(Video *v, int64_t lower_us, int64_t upper_us) {
+    v->segment = lower_us;
+    v->segment_end = upper_us;
+    v->previous_sync = -1;
+}
+
+bool xr_thumbnail_can_retry(Video *v) {
+    return v->segment >= 0 && v->previous_sync >= 0 && !v->waiting;
+}
+
+#if XR_STARTUP_TEST
+void xr_thumbnail_request(Video *v, unsigned slot, int64_t lo, int64_t hi, int64_t target) {
+    v->sample_slot = slot;
+    v->sample_begin = mono_ns();
+    v->decoded_before = v->decoded;
+    v->first_output = v->first_output_ns = -1;
+    v->input.packets_queued = 0;
+    v->input.first_pts = v->input.last_pts = -1;
+    v->stage = "request";
+    LOG("M31 request slot=%u lo=%lld hi=%lld target=%lld retry=%d", slot,
+        (long long)lo, (long long)hi, (long long)target, xr_thumbnail_can_retry(v));
+}
+
+void xr_thumbnail_result(Video *v, int status) {
+    DecoderError e = status == 1 ? (DecoderError){0} : xr_video_error(v);
+    LOG("M31 result slot=%u result=%d stage=%s kind=%d code=%d input=%u first_in=%lld "
+        "last_in=%lld eos=%d decoded=%u first_out=%lld last_out=%lld drained=%d waiting=%d "
+        "pts=%lld first_us=%lld elapsed_us=%lld",
+        v->sample_slot, status, v->stage, e.kind, e.status, v->input.packets_queued,
+        (long long)v->input.first_pts, (long long)v->input.last_pts, v->eos,
+        v->decoded - v->decoded_before, (long long)v->first_output,
+        (long long)(v->decoded == v->decoded_before ? -1 : v->output_pts),
+        v->drained, v->waiting, (long long)(status == 1 ? v->pts : -1),
+        (long long)(v->first_output_ns < 0 ? -1 : (v->first_output_ns - v->sample_begin) / 1000),
+        (long long)(mono_ns() - v->sample_begin) / 1000);
+}
+
+void xr_thumbnail_gpu(unsigned slot, bool ok) {
+    LOG("M31 gpu slot=%u ok=%d", slot, ok);
+}
+#endif
 
 // Thumbnail extraction is synchronous. Detach the borrowed data source on
 // its worker before retiring a still-in-flight image to another thread.
@@ -624,6 +677,7 @@ void xr_thumbnail_detach_input(Video *v) {
 // Synchronous AImage acquisition waits on the producer fence. The previously
 // imported image remains valid while waiting, including on a paused seek.
 static int acquire(Video *v, Picture *picture, bool discard) {
+    THUMB_STAGE("acquire");
     AImage *image = NULL;
     media_status_t status = AImageReader_acquireNextImage(v->reader, &image);
     if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return 0;
@@ -648,6 +702,7 @@ fail:
 // XR thread only, after the previous queue submission fence. Picture owns
 // an acquired ImageReader image, never a detached AHardwareBuffer.
 static int import(Video *v, Picture picture, int64_t *pts) {
+    THUMB_STAGE("import");
 #if XR_STARTUP_TEST
     if (!v->next || v->thumbnail) STARTUP("import");
 #endif
@@ -695,6 +750,54 @@ fail:
     return -1;
 }
 
+// The thumbnail worker owns this extractor. Prefer a single nearest-sync
+// lookup. Only check the other side if a candidate is missing or unusable.
+static bool seek_segment(Video *v, int64_t target) {
+    AMediaExtractor *ex = v->input.extractor;
+    const SeekMode modes[] = { AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC,
+                               AMEDIAEXTRACTOR_SEEK_NEXT_SYNC,
+                               AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC };
+    bool eof = false;
+    v->segment_frames = 0;
+    for (unsigned i = v->previous_sync >= 0; i < 3; i++) {
+        SeekMode mode = modes[i];
+        // Include an index timestamp rounded down to the requested microsecond.
+        int64_t query = target + (mode == AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC && target < INT64_MAX);
+        media_status_t status = AMediaExtractor_seekTo(ex, query, mode);
+        int64_t pts = status == AMEDIA_OK ? AMediaExtractor_getSampleTime(ex) : -1;
+        uint32_t flags = pts >= 0 ? AMediaExtractor_getSampleFlags(ex) : 0;
+#if XR_STARTUP_TEST
+        v->input.seek_status = status;
+        LOG("M31 candidate slot=%u mode=%d query=%lld code=%d landed=%lld flags=%u",
+            v->sample_slot, mode, (long long)query, status, (long long)pts, flags);
+#endif
+        if (status != AMEDIA_OK) {
+            v->decoder_error.status = status;
+            continue;
+        }
+        if (pts < 0) {
+            eof = true;
+            continue;
+        }
+        if (!(flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_SYNC) || pts == v->previous_sync ||
+            pts >= v->segment_end) continue;
+        if (pts < v->segment) {
+            // A short clip can span several slots within a single GOP. Limit
+            // reference work and never publish the preceding slot's image.
+            if (mode != AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC || target - pts > 6000000)
+                continue;
+            v->seek_floor = target;
+        } else {
+            v->seek_floor = pts;
+        }
+        v->previous_sync = pts;
+        v->decoder_error.status = AMEDIA_OK;
+        return true;
+    }
+    v->decoder_error.kind = eof && !v->decoder_error.status ? DEC_END : DEC_SEEK;
+    return false;
+}
+
 // The XR thread supplies the media clock. Keep at most one outstanding
 // release to the ImageReader so a seek can never consume an old generation.
 static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
@@ -711,23 +814,49 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
         }
     }
     if (seek >= 0) {
+        THUMB_STAGE("flush");
         int64_t start = mono_ns();
-        if (v->queued) STARTUP("flush");
-        if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
+        if (v->thumbnail) {
+            v->decoder_error.kind = DEC_DECODE;
+            v->decoder_error.status = 0;
+            v->render_error.kind = DEC_INIT;
+            v->render_error.status = 0;
+        }
+        bool flush_needed = v->queued;
+        if (flush_needed) STARTUP("flush");
+        if (flush_needed) MEDIA(AMediaCodec_flush(v->codec));
         int64_t flush = mono_ns();
         STARTUP("seek");
+        THUMB_STAGE("seek");
+        if (v->thumbnail) {
+            // A missing seek target queues nothing. Do not flush again when
+            // advancing to the next independent slot.
+            v->output = -1;
+            v->queued = v->eos = v->drained = v->format_changed = false;
+        }
         // An MP4 sync point can round down to the requested microsecond.
         // Query just beyond it on first local Surface playback. Never advance
         // the actual presentation floor or accept a later index position.
         bool inclusive = v->surface && !v->thumbnail && !v->decoded &&
                          !v->input.packets && seek > 0 && seek < INT64_MAX;
-        bool located = input_seek(&v->input, seek + inclusive);
+        bool segmented = v->thumbnail && v->segment >= 0;
+        bool located = segmented ? seek_segment(v, seek) : input_seek(&v->input, seek + inclusive);
         if (inclusive) {
             int64_t sync = located ? AMediaExtractor_getSampleTime(v->input.extractor) : -1;
             if (sync < 0 || sync > seek) located = input_seek(&v->input, seek);
         }
+#if XR_STARTUP_TEST
+        if (v->thumbnail) {
+            int64_t landed = located ? AMediaExtractor_getSampleTime(v->input.extractor) : -1;
+            unsigned flags = landed >= 0 ? AMediaExtractor_getSampleFlags(v->input.extractor) : 0;
+            LOG("M31 seek slot=%u flush=%d flush_us=%lld seek_us=%lld code=%d landed=%lld flags=%u",
+                v->sample_slot, flush_needed, (long long)(flush - start) / 1000,
+                (long long)(mono_ns() - flush) / 1000, v->input.seek_status,
+                (long long)landed, flags);
+        }
+#endif
         if (!located) {
-            v->decoder_error.kind = DEC_READ;
+            if (!segmented) v->decoder_error.kind = DEC_READ;
             goto fail;
         }
         if (!v->thumbnail) {
@@ -741,21 +870,14 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
                 v->input.packets ? "enqueue" : "extractor", (long long)(v->seek_ns - flush) / 1000);
         }
         *pending_seek = -1;
-        v->seek_floor = preview ? 0 : seek;
-        if (v->thumbnail && v->segment >= 0) {
-            // A short clip can span multiple slices within one GOP. Never
-            // reuse an earlier slice's sync frame in that case.
-            int64_t sync = AMediaExtractor_getSampleTime(v->input.extractor);
-            if (sync >= v->segment && sync <= seek &&
-                (AMediaExtractor_getSampleFlags(v->input.extractor) & AMEDIAEXTRACTOR_SAMPLE_FLAG_SYNC))
-                v->seek_floor = sync;
-        }
+        if (!segmented) v->seek_floor = preview ? 0 : seek;
         v->output = -1;
         v->queued = v->eos = v->drained = v->format_changed = false;
     }
     if (paused) return 0;
     if (v->drained && v->output < 0) return fresh ? 1 : 2;
     // Bounded non-blocking input for reference frames and codec startup.
+    THUMB_STAGE("feed");
     if (!input_feed(&v->input, v->codec, 4, &v->eos, &v->queued)) {
         if (v->input.codec_error) media_error(&v->decoder_error, v->input.codec_error);
         else v->decoder_error.kind = DEC_READ;
@@ -763,6 +885,7 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
     }
     // Keep the latest due frame and at most one future output. Drop an
     // overdue frame only when a newer eligible frame actually exists.
+    THUMB_STAGE("dequeue");
     ssize_t chosen = -1;
     for (int n = 0; n < 8; n++) {
         if (v->format_changed) {
@@ -804,6 +927,10 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
             if (v->seek_ns && !v->key_ns) v->key_ns = mono_ns();
             v->decoded++;
 #if XR_STARTUP_TEST
+            if (v->thumbnail && v->decoded == v->decoded_before + 1) {
+                v->first_output = info.presentationTimeUs;
+                v->first_output_ns = mono_ns();
+            }
             if (v->decoded == 1) STARTUP("decoded");
 #endif
             if (v->trace)
@@ -815,7 +942,16 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
             }
             v->output = index;
             v->output_pts = info.presentationTimeUs;
+            if (v->thumbnail && v->segment >= 0 && ++v->segment_frames > 180) {
+                v->decoder_error.kind = DEC_THUMB_TIMEOUT;
+                goto fail;
+            }
             if (v->output_pts < v->seek_floor && !v->drained) continue;
+        }
+        if (v->thumbnail && v->segment >= 0 &&
+            (v->output_pts < v->segment || v->output_pts >= v->segment_end)) {
+            v->decoder_error.kind = v->drained ? DEC_END : DEC_SEEK;
+            goto fail;
         }
         bool future = clock >= 0 && v->output_pts > clock;
         if (chosen >= 0) {
@@ -831,6 +967,7 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
     if (chosen < 0) return fresh;
     // Release one frame ahead so an asynchronous ImageReader delivery
     // need not halve playback cadence. Acquire only once its PTS is due.
+    THUMB_STAGE("release");
     MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, chosen, true));
     v->waiting = true;
     if (fresh || (clock >= 0 && v->waiting_pts > clock)) return fresh;
@@ -895,6 +1032,7 @@ static void *seek_worker(void *arg) {
             }
             if (origin >= 0 && !refine_start) refine_start = mono_ns();
             Picture picture = {0};
+            unsigned before = v->decoded;
             int status = decode(v, -1, &seek, 0, &picture, preview);
             if (!status) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
             pthread_mutex_lock(&s->lock);
@@ -903,6 +1041,15 @@ static void *seek_worker(void *arg) {
                 if (picture.image) AImage_delete(picture.image);
                 pthread_mutex_lock(&s->lock);
                 break;
+            }
+            // Only a local handheld Surface with actual reference output
+            // can renew its lease. Do not extend an idle or superseded seek.
+            if (v->surface && !v->input.packets && v->decoded > before && status >= 0) {
+                int64_t now = mono_ns();
+                if (now < s->deadline_ns && now + 1000000000LL > s->deadline_ns) {
+                    int64_t next = now + 1000000000LL;
+                    s->deadline_ns = next < s->max_deadline_ns ? next : s->max_deadline_ns;
+                }
             }
             if (!status) continue;
             if (status < 0 || (status == 2 && origin < 0)) {
@@ -959,6 +1106,7 @@ int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing, bool p
         // A held stick may suspend refinement. Give the final generation
         // its own deadline on release, even after displaying a sync frame.
         s->deadline_ns = mono_ns() + 12000000000LL;
+        s->max_deadline_ns = s->deadline_ns + 6000000000LL;
         pthread_cond_signal(&s->changed);
     }
     bool done = s->done, failed = s->failed;
@@ -1103,14 +1251,15 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
             (long long)predicted_ns, stereo, stereo < 0 || v->surface ? -1 : 1 - stereo);
 }
 
-void xr_surface_draw(Video *v, VkCommandBuffer cmd, const float *camera,
-                     int64_t predicted_ns, int64_t gpu_us) {
+float xr_surface_draw(Video *v, VkCommandBuffer cmd, const float *camera,
+                      const float *flat, int64_t predicted_ns, int64_t gpu_us) {
     float matrix[16] = {0};
     if (camera) {
         // Map a clip-space ray through pitch and yaw, then sample the
         // left eye with the same hemisphere transform as stereo playback.
         float aspect = v->params.screen_aspect;
-        float h = tanf(1.465f * .5f) * fminf(1.f, (16.f / 9.f) / aspect), w = h * aspect;
+        float fov = fminf(2.0943951f, fmaxf(.5235988f, camera[2]));
+        float h = tanf(fov * .5f), w = h * aspect;
         float cy = cosf(camera[0]), sy = sinf(camera[0]);
         float cp = cosf(camera[1]), sp = sinf(camera[1]);
         matrix[0] = cy * w;
@@ -1122,9 +1271,19 @@ void xr_surface_draw(Video *v, VkCommandBuffer cmd, const float *camera,
         matrix[9] = sp;
         matrix[10] = -cy * cp;
     } else {
-        matrix[0] = matrix[5] = matrix[15] = 1.f;
+        // The vertex shader applies aspect fit first. The screen-space
+        // transformation never changes the decoded crop or the color path.
+        float scale = fmaxf(1.f, flat[0]);
+        float aspect = v->params.aspect / v->params.screen_aspect;
+        float x = fmaxf(0.f, fminf(1.f, aspect) * scale - 1.f);
+        float y = fmaxf(0.f, fminf(1.f, 1.f / aspect) * scale - 1.f);
+        matrix[0] = matrix[5] = scale;
+        matrix[12] = fminf(x, fmaxf(-x, flat[1]));
+        matrix[13] = fminf(y, fmaxf(-y, -flat[2]));
+        matrix[15] = 1.f;
     }
     xr_video_draw(v, cmd, matrix, camera ? 0 : -1, predicted_ns, 0.f, gpu_us);
+    return v->params.aspect;
 }
 
 void xr_thumbnail_draw(Video *v, VkCommandBuffer cmd, int eye) {

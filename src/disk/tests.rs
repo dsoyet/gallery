@@ -3,6 +3,7 @@ use std::fs;
 
 fn sample() -> Sample {
     Sample {
+        manifest: vec![],
         pixels: [1, 83, 255, 13].repeat(40 * 16),
         extent: [40, 16],
         pts: 9_876_543_210,
@@ -122,4 +123,29 @@ fn recovery_pressure_and_isolated_clear() {
     assert!(storage::scan(&root).unwrap().is_empty());
     assert!(other.exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn folders_replace_one_record_and_preserve_child_samples() {
+    let dir = directory("folder");
+    let store = Cache::new(dir.clone(), 32 << 30);
+    let mut tile = sample();
+    tile.video = false;
+    tile.manifest = vec![1, 2, 3];
+    store.store(key(0), tile);
+    store.store(key(1), sample());
+    store.flush();
+    let mut old = store.load(&key(0)).unwrap();
+    assert_eq!(old.manifest, [1, 2, 3]);
+    let size = store.stats().bytes;
+    old.manifest.push(4);
+    store.store(key(0), old);
+    store.flush();
+    assert_eq!(store.stats().bytes, size + 1);
+    assert_eq!(store.stats().entries, 2);
+    assert_eq!(store.load(&key(0)).unwrap().manifest, [1, 2, 3, 4]);
+    assert_eq!(store.load(&key(1)).unwrap(), sample());
+    store.clear().unwrap();
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
 }

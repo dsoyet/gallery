@@ -6,7 +6,7 @@ use wgpu::TextureView;
 
 static DISK: OnceLock<Option<Cache>> = OnceLock::new();
 
-fn cache() -> Option<&'static Cache> {
+pub fn cache() -> Option<&'static Cache> {
     DISK.get_or_init(Cache::windows).as_ref()
 }
 
@@ -150,7 +150,11 @@ impl Picture {
         }
     }
 
-    fn restored(sample: Sample) -> Self {
+    pub fn is_restored(&self) -> bool {
+        self.restored.is_some()
+    }
+
+    pub fn restored(sample: Sample) -> Self {
         let [width, height] = sample.extent;
         Self {
             frame: Decoded {

@@ -590,3 +590,19 @@ On an L1 miss, call `load` before opening a decoder. For shared generation, obta
 Raw RGBA8 is the default. In the [Windows comparison](evidence/m30-format.json) it restored the same 16 thumbnails in 95.39 ms versus 134.01 ms for lossless Zstd level 1. Use `Cache::with_encoding` for the compressed option. Both encodings share the same reader and checksum. `Cache::compare` runs three paired trials on up to four existing records and returns aggregate timings.
 
 On Android, use `Sampler::with_segment_sync` for animated thumbnails to avoid unnecessary long-GOP preroll while staying inside each sample interval. The local Surface path accounts for microsecond rounding when starting from an exact sync PTS. `DecoderErrorKind::ThumbnailTimeout` identifies an expired thumbnail request separately from a codec initialization failure.
+
+## Partial Android sampling (Look M31)
+
+Use `sample_range_partial` or `sample_stream_range_partial` on a worker. An open error applies to the request. After a successful open each slot returns its own picture or failure. Keep the actual output PTS and all successful slots even if later seeks fail. The earlier APIs remain available. With segment sync enabled, the extractor requests the nearest sync point, checks the other side on failure and limits reference work to 180 decoded frames. Samples have to fall inside their assigned interval. A missed seek without queued input needs no additional Flush.
+
+The slot deadline is four seconds, with a one-second alternate attempt inside an eight-second batch deadline. Decoder reservation has its own eight-second limit. Submitted images remain leased through GPU completion, including cancellation. These deadlines bound application waits. A blocking platform call can still take longer.
+
+Use `Cache::retry` only after a miss. `record_failure` and `recovered` apply to one versioned slot. The small marker uses exponential backoff and expires independently of valid pictures. A change to the source version or rendering policy selects a different key.
+
+## Final folder textures (Look M32.2)
+
+`Sample::manifest` can carry up to 8192 bytes of checksummed dependency metadata with one processed RGBA8 folder image. Ordinary M30 records have an empty manifest and keep their original representation. A folder update atomically replaces just its record under the shard lock. Use the same `persist_texture`, pressure policy, GPU staging and disk writer as for individual covers. Look owns child selection, validation and the folder overlay. Windows Gallery retains its original video ordering.
+
+## Android Surface transforms (Look M33)
+
+`Video::draw_surface_view` accepts a flat scale and translation in half-screen units, or yaw, pitch and vertical field of view in radians. The caller retains these values across playback commands. The function returns the aspect after pixel-aspect and rotation correction. `draw_surface` preserves the old default entry point. Use `needs_surface_frame` together with host redraw requests so a paused image can react to input without continuous presentation. Interactive transforms change the existing direct draw only.

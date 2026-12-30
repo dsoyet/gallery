@@ -11,9 +11,10 @@ unsafe extern "C" {
         video: *mut c_void,
         cmd: vk::CommandBuffer,
         camera: *const f32,
+        flat: *const f32,
         predicted_ns: i64,
         gpu_us: i64,
-    );
+    ) -> f32;
     fn xr_monotonic_ns() -> i64;
 }
 
@@ -124,7 +125,32 @@ impl Video {
         queue: &Queue,
         camera: Option<[f32; 2]>,
     ) -> Result<bool> {
-        let result = (|| -> Result<bool> {
+        let camera = camera.map(|[yaw, pitch]| [yaw, pitch, 1.465]);
+        // Same target and exclusive ownership as the transformed entry point.
+        unsafe { self.draw_surface_view(texture, queue, camera, [1., 0., 0.]) }
+            .map(|aspect| aspect.is_some())
+    }
+
+    /// Keep stepping pending seeks and stops even when the displayed frame is paused.
+    pub fn needs_surface_frame(&self) -> bool {
+        let input = self.controls.0.input.lock().unwrap();
+        input.mode != 1 || input.pending.is_some() || self.seek >= 0 || self.presented.is_none()
+    }
+
+    /// Draw one retained video image with either yaw, pitch and vertical FOV
+    /// in radians or a flat zoom plus right/down offsets in half-screen units.
+    /// Returns the displayed aspect after sample-aspect and rotation correction.
+    ///
+    /// # Safety
+    /// The device, exclusive image and submission rules of [Self::draw_surface] apply.
+    pub unsafe fn draw_surface_view(
+        &mut self,
+        texture: &Texture,
+        queue: &Queue,
+        camera: Option<[f32; 3]>,
+        flat: [f32; 3],
+    ) -> Result<Option<f32>> {
+        let result = (|| -> Result<Option<f32>> {
             let format = match texture.format() {
                 TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
                 TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
@@ -142,7 +168,7 @@ impl Video {
             let gpu_us = before.elapsed().as_micros() as i64;
             let predicted_ns = unsafe { xr_monotonic_ns() };
             if !self.step(predicted_ns, format)? {
-                return Ok(false);
+                return Ok(None);
             }
             let view = texture.create_view(&Default::default());
             // wgpu-core 31 finalizes each command buffer's Surface image in
@@ -163,6 +189,7 @@ impl Video {
                 ..Default::default()
             });
             let mut draw = self.device.create_command_encoder(&Default::default());
+            let mut aspect = 0.;
             unsafe {
                 let target = view
                     .as_hal::<Vulkan>()
@@ -175,10 +202,11 @@ impl Video {
                 self.surface_view = Some(view);
                 draw.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
                     let cmd = hal.context("Expected Vulkan encoder")?.raw_handle();
-                    xr_surface_draw(
+                    aspect = xr_surface_draw(
                         self.native,
                         cmd,
                         camera.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                        flat.as_ptr(),
                         predicted_ns,
                         gpu_us,
                     );
@@ -192,8 +220,13 @@ impl Video {
             self.submitted = true;
             if self.seek < 0 {
                 unsafe { xr_audio_present(self.audio, self.position.unwrap(), predicted_ns) };
+                // A silent clip uses display deltas. Do not advance it by the
+                // time spent waiting for input while the Surface was paused.
+                if self.state() == State::Paused {
+                    self.last_display = None;
+                }
             }
-            Ok(true)
+            Ok(Some(aspect))
         })();
         if result.is_err() {
             self.presented = None;

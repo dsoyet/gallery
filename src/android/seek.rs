@@ -1,5 +1,23 @@
 use std::time::Duration;
 
+#[cfg(any(test, feature = "thumbnails"))]
+pub fn interval(origin: i64, duration: i64, index: usize, frames: usize) -> std::ops::Range<i64> {
+    let edge = |i: usize| {
+        origin.saturating_add((i128::from(duration) * i as i128 / frames as i128) as i64)
+    };
+    edge(index)..edge(index + 1)
+}
+
+#[test]
+fn original_timeline_keeps_the_last_three_slots_even_if_the_file_ends_early() {
+    let slot = |i| interval(0, 819_285_133, i, 10);
+    assert_eq!(slot(7), 573_499_593..655_428_106);
+    assert!(slot(7).contains(&612_695_416));
+    assert!(!slot(8).contains(&647_730_416));
+    assert_eq!(slot(9).end, 819_285_133);
+    assert_eq!(interval(10_000, 61, 9, 10), 10_054..10_061);
+}
+
 // Keep the requested target independent of the last decoded sync frame.
 pub fn target(pending: i64, displayed: Option<i64>, duration: Option<Duration>, steps: i32) -> i64 {
     let end = duration.map_or(i64::MAX, |d| {

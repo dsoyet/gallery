@@ -15,7 +15,7 @@ pub(super) struct Entry {
     pub modified: SystemTime,
 }
 
-fn name(id: [u8; 16], [w, h]: [u32; 2]) -> String {
+pub(super) fn name(id: [u8; 16], [w, h]: [u32; 2]) -> String {
     format!("g-{:032x}-{w}x{h}.thumb", u128::from_be_bytes(id))
 }
 
@@ -30,7 +30,7 @@ fn parse(file: &str) -> Option<([u8; 16], [u32; 2])> {
     (name(id, extent) == file).then_some((id, extent))
 }
 
-fn directory(root: &Path, shard: u8) -> io::Result<PathBuf> {
+pub(super) fn directory(root: &Path, shard: u8) -> io::Result<PathBuf> {
     let path = root.join(format!("{shard:02x}"));
     fs::create_dir_all(&path)?;
     if !path.symlink_metadata()?.is_dir() {
@@ -48,7 +48,7 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn lock(dir: &Path, exclusive: bool) -> io::Result<File> {
+pub(super) fn lock(dir: &Path, exclusive: bool) -> io::Result<File> {
     let file = open_lock(&dir.join(".gallery.lock"))?;
     if exclusive {
         file.lock()?;
@@ -90,7 +90,7 @@ pub(super) fn read(
     let mut invalid = Vec::new();
     let mut check = |mut item: Entry| -> io::Result<Option<Entry>> {
         let [w, h] = item.extent;
-        if w.max(h) <= 16384 && item.bytes <= u64::from(w) * u64::from(h) * 16 + 1024 {
+        if w.max(h) <= 16384 && item.bytes <= u64::from(w) * u64::from(h) * 16 + 9216 {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -150,12 +150,18 @@ pub(super) fn read(
     Ok(hit)
 }
 
-pub(super) fn write(root: &Path, key: &Key, data: &[u8]) -> io::Result<(Entry, bool)> {
+pub(super) fn write(
+    root: &Path,
+    key: &Key,
+    data: &[u8],
+    replace: bool,
+) -> io::Result<Option<(Entry, Option<u64>)>> {
     let dir = directory(root, key.id[0])?;
     let _guard = lock(&dir, true)?;
     let path = dir.join(name(key.id, key.extent));
-    if let Ok(existing) = entry(&path, key.id, key.extent) {
-        return Ok((existing, false));
+    let existing = entry(&path, key.id, key.extent).ok();
+    if existing.is_some() && !replace {
+        return Ok(None);
     }
     let temp = path.with_extension("thumb.part");
     // All writers acquire this shard exclusively, so any old part is abandoned.
@@ -170,7 +176,10 @@ pub(super) fn write(root: &Path, key: &Key, data: &[u8]) -> io::Result<(Entry, b
         fs::rename(&temp, &path)?;
         #[cfg(unix)]
         File::open(&dir)?.sync_all()?;
-        Ok((entry(&path, key.id, key.extent)?, true))
+        Ok(Some((
+            entry(&path, key.id, key.extent)?,
+            existing.map(|item| item.bytes),
+        )))
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -217,7 +226,23 @@ fn visit(root: &Path, clear: bool) -> io::Result<Vec<Entry>> {
                 continue;
             };
             let temp = label.strip_suffix(".part");
-            let Some((id, extent)) = parse(temp.unwrap_or(label)) else {
+            let base = temp.unwrap_or(label);
+            if let Some(stem) = base.strip_suffix(".retry") {
+                if parse(&format!("{stem}.thumb")).is_some_and(|(id, _)| id[0] == index)
+                    && file.file_type()?.is_file()
+                    && (clear
+                        || temp.is_some()
+                        || file
+                            .metadata()?
+                            .modified()?
+                            .elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(90_000)))
+                {
+                    fs::remove_file(file.path())?;
+                }
+                continue;
+            }
+            let Some((id, extent)) = parse(base) else {
                 continue;
             };
             if id[0] != index || !file.file_type()?.is_file() {
