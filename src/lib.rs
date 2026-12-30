@@ -1,11 +1,14 @@
-//! Full-surface Windows DX12 video playback. See [Player::open].
+//! Windows DX12 playback, Android shared-device playback and portable Grid rendering.
 #[cfg(feature = "thumbnails")]
 pub mod schedule;
 #[cfg(feature = "thumbnails")]
 pub mod thumbnails;
+#[cfg(windows)]
 use std::{
     ffi::{CString, c_char, c_void},
     path::Path,
+};
+use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -13,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
 use wgpu::CurrentSurfaceTexture;
+#[cfg(windows)]
 use windows::core::Interface;
 
 /// Coordinates for a centered, rotated cover crop. Input offsets are relative to the cell center.
@@ -349,6 +354,7 @@ extern "C" fn gallery_position(s: &Controls, us: i64) {
     s.0.position
         .store(us.max(0).saturating_add(1), Ordering::Relaxed);
 }
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "C" fn gallery_configure(
     session: &mut Session,
@@ -375,6 +381,7 @@ extern "C" fn gallery_configure(
     session.geometry = (aspect, angle, mirror);
     k[8] = eye as f32;
 }
+#[cfg(windows)]
 struct Session {
     projection: Projection,
     geometry: (f32, f32, i32),
@@ -389,6 +396,7 @@ struct Session {
     submitted: usize,
     limit: i32,
 }
+#[cfg(windows)]
 unsafe extern "C" {
     fn gallery_play(
         session: *mut c_void,
@@ -432,6 +440,7 @@ extern "C" fn elapsed_seek(s: &Controls, resume: i32) -> u64 {
     let v = s.0.input.lock().unwrap();
     (if resume != 0 { v.released } else { v.active }).map_or(0, |t| t.elapsed().as_micros() as u64)
 }
+#[cfg(windows)]
 #[unsafe(export_name = "gallery_acquire")]
 extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
     // A superseded draw keeps its back buffer. Reuse it on the same queue
@@ -466,6 +475,7 @@ extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
             .map_or(std::ptr::null_mut(), |t| t.raw_resource().as_raw())
     }
 }
+#[cfg(windows)]
 #[unsafe(export_name = "gallery_present_frame")]
 extern "C" fn present_frame(s: &mut Session, ok: i32) {
     let frame = s.frame.take().unwrap();
@@ -571,6 +581,7 @@ fn option(name: &str) -> i32 {
         0
     }
 }
+#[cfg(windows)]
 impl Player {
     /// Start on a worker. Supply a matching wgpu 31 DX12 pair and a configured
     /// Bgra8Unorm surface (no outstanding frame). Until done runs on the worker,

@@ -430,3 +430,7 @@ Enable `thumbnails` without `app`. Run `thumbnails::sample` on bounded workers u
 `schedule::plan` batch indices and an optional AtomicBool cancellation flag. Drop stale results before `Renderer::upload`.
 Use one Renderer per host device and call draw once per submission. Pass the
 displayed Tile's pts and optional audio origin (MIN means absent) to Start::Frame.
+
+## Android Grid integration (Look M4)
+
+Use default-features = false and enable thumbnails for the wgpu 31.0.1 Vulkan tile renderer, scheduling, extension classification and player controls. The Android host supplies static textures and owns the GPU. FFmpeg batch extraction and D3D12VA playback stay on Windows.

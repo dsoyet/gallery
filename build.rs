@@ -1,5 +1,8 @@
 use std::{env, path::PathBuf};
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "android" {
+        return;
+    }
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let root = env::var_os("FFMPEG_DIR")
         .map(PathBuf::from)

@@ -1,0 +1,21 @@
+round=1 options=[]
+loader_ms=33
+GPU=NVIDIA GeForce RTX 4080 Laptop GPU 2560x1600 Fifo
+tex=1422x800 upload_bytes=4550400 vr=0
+play_index=0 sample=0
+format=104 direct_srv=1
+space_us=66361
+open_us=809 seek_decode_us=60983 render_us=4392 audio_wait_us=2
+first_us=66184 pts_error_ticks=0 hw=1 audio=0 fps=60.000 size=7680x4320 ring=2
+video=120 redraw=0 view_fps=0.000 peak_acquire_us=57 peak_draw_us=1719
+gpu_draw n=120 p50_us=248 p95_us=279 p99_us=283 max_us=316
+first_ps_invocations=4096000
+peak_position_us=0 peak_refill_us=0
+peak_read_us=68 peak_decode_us=8501 peak_audio_us=0
+repeat=0 av_p95_us=-1 upload_bytes=0 gpu_copy_bytes=0 submit_fps=59.988
+submitted=120 drops=0 p50=16870 p95=17287 p99=17355 max_late_us=654 wall_us=2050202
+tex=2844x1600 upload_bytes=18201600 vr=0
+preview_restored=true
+wall_ms=3428 peak_ws_MiB=769 peak_vram_MiB=1082 cpu_pct=0.88 gpu_3d_pct=1.22 samples=14 decode_pct=26.37 copy_pct=0.06
+restored_ws_MiB=181 restored_vram_MiB=314
+PASS play8

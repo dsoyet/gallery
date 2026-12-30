@@ -103,3 +103,6 @@ gallery D:\Videos --animated --interval 1.5
 
 可选 thumbnails 功能向宿主公开与 Gallery 共用的有界批次采样、真实帧时间戳、物理像素分页布局及 GPU 投影和纹理绘制。
 宿主复用自己的 Device、Queue，负责异步调度、取消过期批次和限制缓存。保持播放 API 与 Android 路径。
+
+## Look M6 / M7 Android 媒体接口
+保留 Windows DX12、D3D12VA、Surface 交接、零拷贝、性能和现有命令。新增隔离的 Android ARM64 库后端，接收本地文件及调用方唯一 wgpu 31.0.1 Vulkan Device/Queue，复用播放控制、调度、时间戳、暂停继续和 Seek。MediaCodec 硬解 → AHardwareBuffer → Vulkan → wgpu → OpenXR，按实际格式处理 YUV、外部所有权、Fence 和 GPU 完成释放。禁止 CPU 像素读写、软件解码及中间图像复制。供 Look 窗口及按预测姿态分眼渲染 VR180 复用，保持投影与裁剪约定。无需 Android 音频或动态缩略图。以短真机样本的实际画面、解码器、资源和同步日志及控制行为验收，记录能力阻塞与最小方案。Windows Release、单测、Clippy 及短播放回归须无明显退化。
