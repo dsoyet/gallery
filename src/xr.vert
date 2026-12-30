@@ -5,8 +5,9 @@ void main() {
     vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
     vec2 p = (uv - .5) * vec2(2., -2.);
     if (pc.eye < 0) {
-        // Project a 4:3 spatial screen. Clip the oversized triangle in the fragment shader.
-        vec2 fit = min(vec2(1.), vec2(pc.aspect * .75, 4./(3.*pc.aspect)));
+        // The spatial screen is 4:3, a Surface uses its current extent.
+        float screen = pc.screen_aspect > 0. ? pc.screen_aspect : 4./3.;
+        vec2 fit = min(vec2(1.), vec2(pc.aspect / screen, screen / pc.aspect));
         if (pc.radians > 0.) {
             // Each instance covers one of 48 equal arcs. Bend only after
             // fitting, so pillarboxing occupies the same physical span.

@@ -4,7 +4,7 @@ pub const BATCH: usize = 3;
 
 // Match Android Feed.sampleUs and the Windows sparse sampler. Keep the
 // actual decoded PTS separately, since a slice midpoint can fall between frames.
-#[cfg(any(test, all(target_os = "android", feature = "xr")))]
+#[cfg(any(test, all(target_os = "android", feature = "android")))]
 pub(crate) fn sample_us(duration: i64, index: usize, frames: usize) -> i64 {
     let slices = if frames == 1 { 8 } else { 2 * frames };
     (i128::from(duration.max(0)) * (2 * index + 1) as i128 / slices as i128) as i64

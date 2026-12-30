@@ -1,5 +1,7 @@
-//! Quest playback in the host's OpenXR frame loop. No private device or queue.
+//! Single-screen and stereo playback on the host's Vulkan device and queue.
 mod stream;
+mod surface;
+pub use surface::request_device;
 #[cfg(feature = "thumbnails")]
 pub mod thumbnail;
 pub use stream::{ReadAt, StreamOpen};
@@ -75,6 +77,9 @@ pub struct Video {
     seek: i64,
     scrubbing: bool,
     submitted: bool,
+    surface_view: Option<TextureView>,
+    presented: Option<i64>,
+    generation: u64,
 }
 
 fn vulkan(device: &Device) -> Result<(vk::Device, u32)> {
@@ -92,8 +97,8 @@ fn vulkan(device: &Device) -> Result<(vk::Device, u32)> {
 }
 
 impl Video {
-    /// Decode a local video to PRIVATE gralloc buffers. Supply the XR device
-    /// (samplerYcbcrConversion enabled) and per-eye swapchain dimensions.
+    /// Decode a local video to PRIVATE gralloc buffers. Supply a Vulkan device
+    /// with samplerYcbcrConversion and the surface or per-eye dimensions.
     pub fn open(
         path: &Path,
         start: Start,
@@ -149,6 +154,9 @@ impl Video {
                 },
                 scrubbing: false,
                 submitted: false,
+                surface_view: None,
+                presented: None,
+                generation: 0,
             },
         ))
     }
@@ -184,6 +192,9 @@ impl Video {
                 seek: at.as_micros().min(i64::MAX as _) as i64,
                 scrubbing: false,
                 submitted: false,
+                surface_view: None,
+                presented: None,
+                generation: 0,
             },
             opener,
         ))
@@ -216,12 +227,25 @@ impl Video {
         Ok(())
     }
 
-    fn step(&mut self, time_ns: i64) -> Result<bool> {
+    /// The selected image PTS, never a requested seek target or a stale
+    /// generation. Sample after a successful draw for subtitle compositing.
+    pub fn presented_us(&self) -> Option<i64> {
+        self.presented
+    }
+
+    /// Monotonic seek generation for this session's subtitle timeline.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn step(&mut self, time_ns: i64, surface: vk::Format) -> Result<bool> {
         let mut v = self.controls.0.input.lock().unwrap();
         if v.finished.is_some() {
+            self.presented = None;
             return Ok(false);
         }
         if v.mode == 2 {
+            self.presented = None;
             v.finished = Some(State::Stopped);
             return Ok(false);
         }
@@ -237,6 +261,10 @@ impl Video {
                 return Ok(false);
             }
         }
+        ensure!(
+            unsafe { surface::xr_video_pass(self.native, surface) } != 0,
+            "Unsupported video target"
+        );
         let mut request = self.last_display.is_none() && self.seek >= 0;
         let mut issued = None;
         if let Some(steps) = v.pending.take().filter(|&n| n != 0) {
@@ -251,6 +279,10 @@ impl Video {
         drop(v);
         let last = self.last_display.replace(time_ns).unwrap_or(time_ns);
         if self.seek >= 0 {
+            if request {
+                self.presented = None;
+                self.generation += 1;
+            }
             // The worker owns both codecs until status 2. The XR thread
             // touches only the last imported image and the one-slot mailbox.
             let mut pts = 0;
@@ -266,6 +298,7 @@ impl Video {
             };
             ensure!(status >= 0, "Android seek failed (see GalleryXR)");
             if status > 0 {
+                self.presented = Some(pts);
                 self.position = Some(pts);
                 gallery_position(&self.controls, pts);
                 if status == 2 {
@@ -299,12 +332,14 @@ impl Video {
         } {
             0 => {}
             1 => {
+                self.presented = Some(pts);
                 self.clock.get_or_insert(pts);
                 self.position = Some(pts);
                 gallery_position(&self.controls, pts);
             }
             2 if audio_active => {} // Keep the last image until output drains.
             2 => {
+                self.presented = None;
                 self.controls.0.input.lock().unwrap().finished = Some(State::Ended);
                 return Ok(false);
             }
@@ -357,7 +392,7 @@ impl Video {
             let before = Instant::now();
             self.drain()?;
             let gpu_us = before.elapsed().as_micros() as i64;
-            if !self.step(predicted_ns)? {
+            if !self.step(predicted_ns, vk::Format::UNDEFINED)? {
                 return Ok(false);
             }
             let view = |i: usize| -> Result<vk::ImageView> {
@@ -397,6 +432,7 @@ impl Video {
             Ok(true)
         })();
         if result.is_err() {
+            self.presented = None;
             self.controls.0.input.lock().unwrap().finished = Some(State::Failed(-1));
         }
         result

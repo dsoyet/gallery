@@ -129,3 +129,20 @@ M16 输入留给应用。M17 保留 Video::draw，增加 draw_curved 接收相�
 保持 Video 控制与双眼绘制接口、wgpu 31.0.1、MediaCodec → AHardwareBuffer → Vulkan 直接采样、HDR 和 AAudio。保持本地与 SMB 8K60 Main10 VR180、Windows 全部行为及性能。定位移至工作线程，累计并限界 ±60 秒目标，合并请求，按 generation 丢弃过期音视频，减少 Flush/音频重置。连续跳转优先附近同步帧，操作结束按需收敛，正确恢复同步。等待时保留有效画面持续双眼提交，严格管理 Fence 及外部缓冲生命周期，不回读上传或增加中间复制、全片扫描缓存。
 通过 Look 以真实普通片、VR180、高分辨率、长短 GOP 验证连续双向、交替、首尾、暂停及恢复。对比输入至请求、Extractor、Flush、同步帧及参考解码、GPU 等待、音频重置及恢复、首张新帧、XR 间隔和停顿、请求与执行数。今后 Quest 媒体、缩略图及交互仅在 XR 公共锁内只读使用头显已有真实媒体和实际共享，禁止生成、复制、改动媒体或扫描无关目录。缺项如实记录，只提交脱敏统计，必要截图仅本地。Windows Release、单测、Clippy 和必要短回归。M13 延期。
 M22 仅为 Android 提供缓存 Tile 的现有纹理视图供 Look 球面合批采样，复用同一 GPU 资源，禁止额外复制或改变 Windows 路径。
+
+## Look M23–M26 · 平台与字幕增量契约
+
+沿用历史需求与验收记录。固定 wgpu 31.0.1，每个应用单 Device/Queue，Windows winit/DX12、D3D12VA、WinMM、Gallery Surface 独占与归还，Quest 球面墙、Passthrough、手势、多窗口、SMB、HDR、VR180、M21 异步 Seek 均保留。禁止 CPU 回读或重传视频、软件解码回退及无用中间复制。M13 不在本轮。
+
+### M24 共享媒体
+Gallery Android Video / Player 接受本地路径或 ReadAt 随机流、Start::At(缩略图 PTS)、宿主设备和尺寸。保留双眼 draw_curved，新增单屏 Vulkan Surface 呈现，宿主控制 acquire/submit/present，释放前同步在途引用，尺寸变化和暂停恢复不重置播放上下文。共用 MediaCodec → AHardwareBuffer → Vulkan YCbCr、AAudio 时钟、旋转裁剪比例、HDR10/HLG 色调映射、VR180（单眼可拖动）、动态缩略图、暂停继续、连续关键帧及精确定位。保留 Gallery 独立 Android 路径。互操作缺失时明确诊断。
+
+### M25 Gallery subtitles
+按播放会话异步启动本地或 SMB 同目录枚举与有界按需读取，来源接口只提供同级文件名和只读内容，不递归、不联网找字幕。完整视频主干 Unicode 规范化并忽略大小写，后缀边界为点、下划线、连字符或空格，允许长工具和版本链，禁止串段。独立 chinese（含 ja.whisperjav.chinese）优先，再简体 zh-CN/zh-Hans/chs、繁体 zh-TW/zh-Hant/cht，同档确定性选择。排除日语原稿和 subtrans，未标记仅接受可靠中文。解析 SRT、ASS/SSA（基础样式、换行）、WebVTT，支持 UTF-8/16、GBK、GB18030、Big5。无内嵌、PGS、复杂特效、翻译或选择 UI。
+时间轴按实际提交的媒体 PTS（微秒）和 Seek generation 查询，支持暂停、继续、连续定位、重叠、多行及间隔，拒绝晚到旧结果，结束/切换清空。不得在 GUI/XR 帧线程做网络读取或解析。
+
+### M26 字幕合成
+播放目标所有者使用独立 GPU 字形资源，优先 glyphon，中文系统字体回退，简繁及中英双语、多行居中白字黑描边、安全边距、无面板。仅在文本/样式或布局尺度改变时重排，无匹配不创建绘制资源。Windows 在 Gallery 呈现内叠加。手机平板随方向和尺寸调整，底部固定，不参与视频缩放和 VR 投影。Quest 平面/曲面窗口下方合成，VR180 采用视野下方独立空间文字，稳定双眼深度，转头可读，遵守 Layer 上限，不修改解码纹理。
+
+### 验收
+现有测试、Clippy、Release 和 Windows 真实播放短基准，核查零拷贝、音画时钟、Surface 交接及字幕。两台 Android 分别验收安装启动、真实目录、滚动选择、动态缩略图 PTS、旋转恢复、普通与 VR180、暂停继续、连续定位、字幕同步和结束返回。Quest 无人值守回归球面墙与两类视频往返、定位及字幕。按物理设备加锁、显式 ADB ID，使用已有真实视频与长后缀字幕，不生成/复制视频，不修改原件。缺少样本或能力单列缺口。只保存脱敏结构化数据，禁止上传私人媒体、文件名、原文与未脱敏画面。

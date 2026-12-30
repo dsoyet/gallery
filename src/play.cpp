@@ -50,7 +50,7 @@ struct Renderer {
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     Slot slots[3];
-    // Swapped with a retiring slot only after a successful VR Present.
+    // The retained frame can be redrawn without touching decoded pixels.
     Slot current;
     UINT64 serial = 0;
     SwsContext *scale = nullptr;
@@ -335,7 +335,7 @@ extern "C" int gallery_take_steps(void *);
 extern "C" uint64_t gallery_elapsed_seek(void *, int);
 extern "C" int gallery_control(void *, int);
 extern "C" ID3D12Resource *gallery_acquire(void *, float *);
-extern "C" void gallery_present_frame(void *, int);
+extern "C" bool gallery_present_frame(void *, int, int64_t);
 extern "C" int gallery_queue_video(void *, bool);
 extern "C" void gallery_draw_done(void *, int, bool);
 extern "C" bool gallery_await_draw(void *, bool);
@@ -348,6 +348,8 @@ struct Projection {
     Renderer &renderer;
     float *k;
     AVFrame *pending = nullptr;
+    int64_t pending_us = 0, shown_us = 0;
+    bool caption = false;
     std::future<void> worker;
     int64_t acquireMax = 0, drawMax = 0;
     std::vector<int64_t> latency, intervals;
@@ -383,7 +385,8 @@ struct Projection {
         // Negative errors also wake a paused producer on redraw failure.
         gallery_draw_done(user, status, videos != 0);
     }
-    bool submit(AVFrame *frame) {
+    bool submit(AVFrame *frame, int64_t pts_us) {
+        pending_us = pts_us;
         pending = frame;
         if (!worker.valid())
             return draw(false);
@@ -421,12 +424,13 @@ struct Projection {
             try {
                 renderer.draw(target, fresh ? pending : renderer.current.held, k, !fresh);
             } catch (...) {
-                gallery_present_frame(session, 0);
+                gallery_present_frame(session, 0, 0);
                 throw;
             }
             if (!fresh || !videos || gallery_control(user, 0) < 2) break;
         }
-        gallery_present_frame(session, fresh ? 1 : 2);
+        if (fresh) shown_us = pending_us;
+        caption = gallery_present_frame(session, fresh ? 1 : 2, shown_us);
         if (measure) {
             auto now = av_gettime_relative();
             drawMax = std::max(drawMax, now - acquired);
@@ -438,7 +442,7 @@ struct Projection {
             }
         }
         if (fresh) {
-            if (vr) {
+            if (vr || (caption && pending->format != AV_PIX_FMT_D3D12)) {
                 // Queue order protects all previous redraws until this slot retires.
                 auto &slot = renderer.slots[(renderer.serial - 1) % renderer.depth];
                 if (pending->format != AV_PIX_FMT_D3D12) {
@@ -453,6 +457,29 @@ struct Projection {
         }
         if (vr && video) finish(fresh ? 1 : 2);
         return fresh;
+    }
+    // Look keeps the last presented frame on natural end. Remove a visible
+    // caption before returning the Surface, after joining the VR worker.
+    void clearCaption() {
+        if (!caption || gallery_control(user, 0) != 0)
+            return;
+        auto target = gallery_acquire(session, k);
+        if (!target)
+            return;
+        if (!k[8]) {
+            // Flat hardware playback already retains this frame in the ring.
+            // Transfer the reference before draw recycles a depth-one slot.
+            auto &slot = renderer.slots[(renderer.serial - 1) % renderer.depth];
+            if (slot.held->format == AV_PIX_FMT_D3D12)
+                std::swap(renderer.current.held, slot.held);
+        }
+        try {
+            renderer.draw(target, renderer.current.held, k, true);
+        } catch (...) {
+            gallery_present_frame(session, 0, 0);
+            throw;
+        }
+        gallery_present_frame(session, 3, shown_us);
     }
     void report() {
         fprintf(stderr, "video=%llu redraw=%llu view_fps=%.3f peak_acquire_us=%lld peak_draw_us=%lld\n",
@@ -934,7 +961,7 @@ extern "C" int gallery_play(void *session, void *user, const char *path, ID3D12D
             if (submitted && gallery_control(user, 0) >= 2)
                 continue;
             auto before = limit ? av_gettime_relative() : 0;
-            if (!projection.submit(v.frame))
+            if (!projection.submit(v.frame, av_sat_sub64(v.pts, start)))
                 continue;
             gallery_position(user, av_sat_sub64(v.pts, start));
             ++submitted;
@@ -1014,6 +1041,7 @@ extern "C" int gallery_play(void *session, void *user, const char *path, ID3D12D
                 break;
         }
         projection.stop();
+        projection.clearCaption();
         if (limit) {
             projection.report();
             renderer.reportStats();

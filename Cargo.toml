@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+glyphon = { git = "https://github.com/grovesNL/glyphon", rev = "8c1c2abdac42b08a4d835022809cd0be13d7fe06" }
+chardetng = "0.1"
+encoding_rs = "0.8"
+unicode-normalization = "0.1"
 winit = { version = "0.30", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
@@ -27,7 +31,8 @@ required-features = ["app"]
 
 [features]
 default = ["app"]
-xr = ["dep:anyhow", "dep:ash"]
+xr = ["android"]
+android = ["dep:anyhow", "dep:ash"]
 thumbnails = ["dep:bytemuck", "wgpu/wgsl"]
 app = [
     "dep:winit", "dep:pollster", "thumbnails",

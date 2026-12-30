@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf};
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "android" {
-        if env::var_os("CARGO_FEATURE_XR").is_some() {
+        if env::var_os("CARGO_FEATURE_ANDROID").is_some() {
             android();
         }
         return;

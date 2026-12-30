@@ -1,11 +1,13 @@
 //! Windows DX12 playback, Android shared-device playback and portable Grid rendering.
-#[cfg(all(target_os = "android", feature = "xr"))]
+#[cfg(all(target_os = "android", feature = "android"))]
 pub mod android;
-#[cfg(any(test, all(target_os = "android", feature = "xr")))]
+pub mod captions;
+#[cfg(any(test, all(target_os = "android", feature = "android")))]
 #[path = "android/seek.rs"]
 mod quest_seek;
 #[cfg(feature = "thumbnails")]
 pub mod schedule;
+pub mod subtitles;
 #[cfg(feature = "thumbnails")]
 pub mod thumbnails;
 #[cfg(windows)]
@@ -388,6 +390,7 @@ extern "C" fn gallery_configure(
 }
 #[cfg(windows)]
 struct Session {
+    captions: captions::Overlay,
     projection: Projection,
     geometry: (f32, f32, i32),
     #[cfg(feature = "bench")]
@@ -482,18 +485,24 @@ extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
 }
 #[cfg(windows)]
 #[unsafe(export_name = "gallery_present_frame")]
-extern "C" fn present_frame(s: &mut Session, ok: i32) {
+extern "C" fn present_frame(s: &mut Session, ok: i32, pts_us: i64) -> bool {
     let frame = s.frame.take().unwrap();
+    let mut caption = false;
     if ok != 0 {
         // SAFETY: The native full-screen draw writes every pixel and restores
         // PRESENT on this same queue. Prevent wgpu from clearing that work.
         unsafe { frame.texture.mark_externally_initialized() };
+        // A final redraw (3) leaves only the video on a retained Surface.
+        caption = ok != 3
+            && s.captions
+                .composite(&s.device, &s.queue, &frame.texture, pts_us, 0)
+                .is_some();
         s.queue.present(frame);
         // Native draws bypass Queue::submit. Retire wgpu's internal present
         // submissions without waiting for the GPU, including on VR redraws.
         let _ = s.device.poll(wgpu::PollType::Poll);
-        if ok == 2 {
-            return;
+        if ok != 1 {
+            return caption;
         }
         s.submitted += 1;
         #[cfg(feature = "bench")]
@@ -575,6 +584,7 @@ extern "C" fn present_frame(s: &mut Session, ok: i32) {
             eprintln!("space_us={}", s.started.elapsed().as_micros());
         }
     }
+    caption
 }
 fn option(name: &str) -> i32 {
     if cfg!(feature = "bench") {
@@ -602,6 +612,7 @@ impl Player {
         done: impl FnOnce(State) + Send + 'static,
     ) -> Result<Self, &'static str> {
         let started = Instant::now();
+        let captions = captions::Overlay::new(subtitles::Subtitles::local(path));
         let path = CString::new(format!(
             "file:{}",
             path.to_str().ok_or("Invalid Unicode path")?
@@ -636,6 +647,7 @@ impl Player {
         };
         let mut k = [0.; 24];
         let mut session = Session {
+            captions,
             #[cfg(feature = "bench")]
             test_player: player.clone(),
             frame: None,

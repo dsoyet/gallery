@@ -8,4 +8,7 @@ layout(push_constant) uniform Params {
     int primaries;
     float peak;
     float radians;
+    int rotation;
+    int unorm;
+    float screen_aspect;
 } pc;

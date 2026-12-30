@@ -100,6 +100,14 @@ static int setup(Video *v, VkAndroidHardwareBufferFormatPropertiesANDROID *fmt) 
                                        .pColorBlendState = &blend,
                                        .layout = v->pl,
                                        .renderPass = v->pass};
+#ifdef VIDEO_SURFACE
+    // Rotation may resize a Surface without changing the decoded image.
+    VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2, .pDynamicStates = states};
+    if (v->surface) pc.pDynamicState = &dynamic;
+#endif
     CHECK(vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pc, NULL, &v->pipeline));
     return 1;
 fail:

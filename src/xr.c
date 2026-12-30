@@ -47,8 +47,10 @@ typedef struct {
     float transform[16], crop[4], margin[2], aspect;
     int32_t eye, transfer, primaries;
     float peak, radians;
+    int32_t rotation, unorm;
+    float screen_aspect;
 } Params;
-_Static_assert(sizeof(Params) == 112, "xr_params.glsl push constants");
+_Static_assert(sizeof(Params) == 124, "xr_params.glsl push constants");
 
 typedef struct {
     int32_t standard, primaries, range, transfer;
@@ -83,6 +85,8 @@ typedef struct {
     VkDevice device;
     uint32_t family;
     VkExtent2D size;
+    VkFormat surface;
+    float pixel_aspect;
     VkRenderPass pass;
     VkFramebuffer framebuffer[2];
     VkSamplerYcbcrConversion conversion;
@@ -256,11 +260,16 @@ static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesAN
 
 #define VIDEO_PUSH_BYTES sizeof(Params)
 #define VIDEO_CONFIGURE_BUFFER configure_buffer
+#define VIDEO_SURFACE
 #include "ycbcr.h"
 
-void xr_video_detach(Video *v) {
+void xr_surface_release(Video *v) {
     for (int i = 0; i < 2; i++) vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
     memset(v->framebuffer, 0, sizeof(v->framebuffer));
+}
+
+void xr_video_detach(Video *v) {
+    xr_surface_release(v);
     release_image(v);
 }
 
@@ -307,6 +316,8 @@ static int64_t mono_ns(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+int64_t xr_monotonic_ns(void) { return mono_ns(); }
+
 static void trace_flag(void *cookie, const char *key, const char *value, uint32_t serial) {
     (void)key;
     (void)serial;
@@ -342,25 +353,9 @@ static Color color_aspects(Color c, AMediaFormat *format) {
     return c;
 }
 
-static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration, bool thumbnail) {
-    Video *v = calloc(1, sizeof(Video));
-    if (!v) return NULL;
-    v->device = device;
-    v->family = family;
-    v->size = (VkExtent2D){w, h};
-    v->thumbnail = thumbnail;
-    v->output = -1;
-    if (!thumbnail) {
-        LOG("open mono_ns=%lld", (long long)mono_ns());
-        const prop_info *prop = __system_property_find("log.tag.GalleryXR");
-        if (prop) __system_property_read_callback(prop, trace_flag, &v->trace);
-    }
-    AMediaFormat *format = NULL;
-    v->properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
-        device, "vkGetAndroidHardwareBufferPropertiesANDROID");
-    REQUIRE(v->properties);
-    VkAttachmentDescription color = {.format = VK_FORMAT_R8G8B8A8_SRGB,
+int xr_video_pass(Video *v, VkFormat surface) {
+    if (v->pass) return v->surface == surface;
+    VkAttachmentDescription color = {.format = surface ? surface : VK_FORMAT_R8G8B8A8_SRGB,
                                      .samples = VK_SAMPLE_COUNT_1_BIT,
                                      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                                      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -383,13 +378,53 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-    if (thumbnail) {
+    if (v->thumbnail) {
         color.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         pass.dependencyCount = 1;
         pass.pDependencies = &after_clear;
     }
-    CHECK(vkCreateRenderPass(device, &pass, NULL, &v->pass));
+    VkSubpassDependency dependencies[] = {after_clear, {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT}};
+    if (surface) {
+        // wgpu transitions every Surface image to PRESENT at the end of
+        // each tracked command buffer. Restore that layout for the host.
+        color.initialLayout = color.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        pass.dependencyCount = 2;
+        pass.pDependencies = dependencies;
+        v->params.unorm = surface == VK_FORMAT_R8G8B8A8_UNORM || surface == VK_FORMAT_B8G8R8A8_UNORM;
+        LOG("Vulkan Surface format=%d direct sampling", surface);
+    }
+    CHECK(vkCreateRenderPass(v->device, &pass, NULL, &v->pass));
+    v->surface = surface;
+    return 1;
+fail:
+    return 0;
+}
+
+static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
+                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration, bool thumbnail) {
+    Video *v = calloc(1, sizeof(Video));
+    if (!v) return NULL;
+    v->device = device;
+    v->family = family;
+    v->size = (VkExtent2D){w, h};
+    v->thumbnail = thumbnail;
+    v->output = -1;
+    if (!thumbnail) {
+        LOG("open mono_ns=%lld", (long long)mono_ns());
+        const prop_info *prop = __system_property_find("log.tag.GalleryXR");
+        if (prop) __system_property_read_callback(prop, trace_flag, &v->trace);
+    }
+    AMediaFormat *format = NULL;
+    if (thumbnail) REQUIRE(xr_video_pass(v, VK_FORMAT_UNDEFINED));
+    v->properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
+        device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    REQUIRE(v->properties);
     REQUIRE(input_open(&v->input, fd, bytes, source));
     const char *mime = NULL;
     for (size_t i = 0; i < AMediaExtractor_getTrackCount(v->input.extractor); i++) {
@@ -408,6 +443,18 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     int width, height;
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) && width > 0);
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height) && height > 0);
+    int32_t sar_width, sar_height;
+    v->pixel_aspect = 1.f;
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_SAR_WIDTH, &sar_width) && sar_width > 0 &&
+        AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_SAR_HEIGHT, &sar_height) && sar_height > 0)
+        v->pixel_aspect = (float)sar_width / sar_height;
+    int32_t rotation;
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_ROTATION, &rotation)) {
+        // ImageReader samples coded coordinates. Apply display rotation
+        // exactly once in the shader instead of relying on a window transform.
+        v->params.rotation = (rotation % 360 + 360) % 360;
+        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_ROTATION, 0);
+    }
     AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, duration);
     v->color = v->track = color_aspects((Color){0}, format);
     if (!thumbnail)
@@ -424,9 +471,11 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     REQUIRE(v->codec);
     char *name = NULL;
     MEDIA(AMediaCodec_getName(v->codec, &name));
-    // Quest 3 hardware codecs only. Never accept Android software components.
-    bool hardware = (!strncmp(name, "c2.qti.", 7) || !strncmp(name, "OMX.qcom.", 9)) &&
-                    !strstr(name, ".sw.");
+    // Qualcomm on Quest/phone, XRING on tablet. Never admit generic
+    // Android software components on a missing hardware profile.
+    bool hardware = (!strncmp(name, "c2.qti.", 7) || !strncmp(name, "OMX.qcom.", 9) ||
+                     !strcmp(name, "c2.xring.avc.decoder") || !strcmp(name, "c2.xring.hevc.decoder") ||
+                     !strcmp(name, "c2.xring.av1.decoder")) && !strstr(name, ".sw.");
     LOG("%sMediaCodec=%s hardware=%d %s %dx%d duration_us=%lld profile=%d level=%d fps=%.3f",
         thumbnail ? "thumb " : "", name, hardware, mime, width, height, (long long)*duration,
         profile, level, fps);
@@ -517,7 +566,9 @@ static int import(Video *v, Picture picture, int64_t *pts) {
     v->params.crop[3] = height / desc.height;
     v->params.margin[0] = 1.f / width;
     v->params.margin[1] = 1.f / height;
-    v->params.aspect = width / height;
+    v->params.aspect = width * v->pixel_aspect / height;
+    if (v->params.rotation == 90 || v->params.rotation == 270)
+        v->params.aspect = 1.f / v->params.aspect;
     VkDescriptorImageInfo view = {v->sampler, slot->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                   .dstSet = v->set,
@@ -794,7 +845,7 @@ bool xr_video_starved(Video *v) {
 }
 
 int xr_video_targets(Video *v, const VkImageView *targets) {
-    for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
+    for (int i = 0; i < (v->thumbnail || v->surface ? 1 : 2); i++) {
         vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
         v->framebuffer[i] = VK_NULL_HANDLE;
         VkFramebufferCreateInfo fb = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -812,6 +863,12 @@ int xr_thumbnail_target(Video *v, VkImageView target) {
     return v->thumbnail && xr_video_targets(v, &target);
 }
 
+int xr_surface_target(Video *v, VkImageView target, uint32_t w, uint32_t h) {
+    v->size = (VkExtent2D){w, h};
+    v->params.screen_aspect = (float)w / h;
+    return v->surface && xr_video_targets(v, &target);
+}
+
 void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int stereo,
                    int64_t predicted_ns, float radians, int64_t gpu_us) {
     v->params.radians = stereo < 0 ? radians : 0.f;
@@ -827,16 +884,21 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
+    for (int i = 0; i < (v->thumbnail || v->surface ? 1 : 2); i++) {
         v->params.eye = stereo < 0 ? -1 : (i ^ stereo);
         memcpy(v->params.transform, matrices + 16 * i, sizeof(v->params.transform));
-        VkClearValue black = {.color = {.float32 = {0, 0, 0, stereo < 0 ? 0.f : 1.f}}};
+        VkClearValue black = {.color = {.float32 = {0, 0, 0, stereo < 0 && !v->surface ? 0.f : 1.f}}};
         VkRenderPassBeginInfo render = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                         .renderPass = v->pass, .framebuffer = v->framebuffer[i],
                                         .renderArea = {{0, 0}, v->size},
                                         .clearValueCount = 1, .pClearValues = &black};
         vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipeline);
+        if (v->surface) {
+            VkViewport viewport = {0, 0, v->size.width, v->size.height, 0, 1};
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &render.renderArea);
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pl, 0, 1, &v->set, 0, NULL);
         vkCmdPushConstants(cmd, v->pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(Params), &v->params);
@@ -873,8 +935,33 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
             (long long)v->pts, (long long)predicted_ns, (long long)mono_ns(),
             stereo, (long long)v->clock);
     if (v->frames == 1 || v->frames % 60 == 0)
-        LOG("wgpu Vulkan AHB -> XR x2 frame=%u PTS=%lld predicted_ns=%lld eye_order=%d,%d",
-            v->frames, (long long)v->pts, (long long)predicted_ns, stereo, stereo < 0 ? -1 : 1 - stereo);
+        LOG("wgpu Vulkan AHB -> %s frame=%u PTS=%lld predicted_ns=%lld eye_order=%d,%d",
+            v->surface ? "Surface" : "XR x2", v->frames, (long long)v->pts,
+            (long long)predicted_ns, stereo, stereo < 0 || v->surface ? -1 : 1 - stereo);
+}
+
+void xr_surface_draw(Video *v, VkCommandBuffer cmd, const float *camera,
+                     int64_t predicted_ns, int64_t gpu_us) {
+    float matrix[16] = {0};
+    if (camera) {
+        // Map a clip-space ray through pitch and yaw, then sample the
+        // left eye with the same hemisphere transform as stereo playback.
+        float aspect = v->params.screen_aspect;
+        float h = tanf(1.465f * .5f) * fminf(1.f, (16.f / 9.f) / aspect), w = h * aspect;
+        float cy = cosf(camera[0]), sy = sinf(camera[0]);
+        float cp = cosf(camera[1]), sp = sinf(camera[1]);
+        matrix[0] = cy * w;
+        matrix[2] = sy * w;
+        matrix[4] = -sy * sp * h;
+        matrix[5] = cp * h;
+        matrix[6] = cy * sp * h;
+        matrix[8] = sy * cp;
+        matrix[9] = sp;
+        matrix[10] = -cy * cp;
+    } else {
+        matrix[0] = matrix[5] = matrix[15] = 1.f;
+    }
+    xr_video_draw(v, cmd, matrix, camera ? 0 : -1, predicted_ns, 0.f, gpu_us);
 }
 
 void xr_thumbnail_draw(Video *v, VkCommandBuffer cmd, int eye) {
