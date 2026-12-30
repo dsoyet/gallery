@@ -459,5 +459,14 @@ directly into the XR views. The release barrier returns ownership to FOREIGN.
 The host submits the supplied raw-only encoder on its wgpu queue. Video waits
 for that submission before changing descriptors, releasing the previous image
 or destroying framebuffers. See `GalleryXR` in logcat for the codec, import,
-PTS, controls and eye order. There is no Android audio output or pixel-copy
-fallback in this library.
+PTS, controls and eye order.
+No pixel-copy fallback is provided.
+
+Video playback uses the first audio track, a separate MediaCodec and an
+AAudio output stream. Each XR tick services a bounded number of packets.
+The presentation timestamp and monotonic clock estimate the played sample
+position. During initialization the clock holds, then falls back to consumed
+frames if timestamps are unavailable. Missing, failed or drained audio uses
+XR time deltas. Seek discards old PCM and restarts at the actual video PTS.
+The last image remains until audio drains. The AV log compares image PTS
+with the output position at draw time. It does not measure acoustic latency.

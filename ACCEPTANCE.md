@@ -13,3 +13,9 @@ The importer binds dedicated hardware buffer memory and uses an immutable YCbCr 
 ## M7 · VR180, 2026-12-30
 
 The same run used a 1024 × 512 H.264 SBS pattern. The window, left-first immersion, return to window and reversed eye order were confirmed in Look's dual-layer captures and the same log. 460 decoded buffer acquisitions and 1,381 draws preceded stop. Testing was unattended and limited to the two local AVC samples.
+
+## M8 · Quest audio, 2026-12-30
+
+Look on CS64 exercised 30 fps AVC with a white stripe and 1 kHz pulse every second. MediaCodec c2.android.aac.decoder fed 48 kHz stereo PCM to AAudio. AudioFlinger showed the application track active. PTS held at 3,200,000 µs over pause and resume. The 60 s seek restarted audio at the decoded 65,000,000 µs sync sample. Absolute video PTS versus AAudio clock P95 at draw time measured 28.062 / 31.979 / 28.833 / 32.792 ms for startup, resume, seek and VR180. One xrun was logged on the last VR sample during drain. All 576,512 written frames drained. Silent video reached EOS after 150 acquisitions. No acoustic recording or subjective listening test. [Look evidence](https://github.com/dsoyet/look/tree/main/evidence/m8).
+
+Windows Release, 10 tests, Clippy and ARM64 task check:xr passed. The 120-frame 1080p60 Windows run measured 59.983 FPS with hardware direct sampling, no drops, repeats, uploads or intermediate copies, and successful preview restoration.

@@ -1,4 +1,5 @@
 //! Quest playback in the host's OpenXR frame loop. No private device or queue.
+
 use crate::{Controls, Player, Start, State, gallery_position};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -31,17 +32,37 @@ unsafe extern "C" {
         predicted_ns: i64,
     );
     fn xr_video_close(video: *mut c_void);
+    fn xr_audio_open(fd: i32, bytes: i64) -> *mut c_void;
+    fn xr_audio_reset(audio: *mut c_void);
+    fn xr_audio_step(audio: *mut c_void, paused: i32, clock: &mut i64) -> i32;
+    fn xr_audio_present(audio: *mut c_void, pts: i64, predicted_ns: i64);
+    fn xr_audio_close(audio: *mut c_void);
 }
 
 pub struct Video {
     device: Device,
     native: NonNull<c_void>,
+    audio: *mut c_void,
     controls: Controls,
     last_display: Option<i64>,
     clock: Option<i64>,
     position: Option<i64>,
     seek: i64,
     submitted: bool,
+}
+
+fn vulkan(device: &Device) -> Result<(vk::Device, u32)> {
+    let hal = unsafe { device.as_hal::<Vulkan>() }.context("Expected Vulkan")?;
+    for ext in [
+        c"VK_ANDROID_external_memory_android_hardware_buffer",
+        c"VK_EXT_queue_family_foreign",
+    ] {
+        ensure!(
+            hal.enabled_device_extensions().contains(&ext),
+            "Missing {ext:?}"
+        );
+    }
+    Ok((hal.raw_device().handle(), hal.queue_family_index()))
 }
 
 impl Video {
@@ -56,26 +77,18 @@ impl Video {
         let Start::At(at) = start else {
             anyhow::bail!("Android requires a time offset, not FFmpeg stream ticks");
         };
-        let hal = unsafe { device.as_hal::<Vulkan>() }.context("Expected Vulkan")?;
-        for ext in [
-            c"VK_ANDROID_external_memory_android_hardware_buffer",
-            c"VK_EXT_queue_family_foreign",
-        ] {
-            ensure!(
-                hal.enabled_device_extensions().contains(&ext),
-                "Missing {ext:?}"
-            );
-        }
+        let (raw, family) = vulkan(device)?;
         let file = File::open(path)?;
+        let bytes = file.metadata()?.len().try_into()?;
         let mut duration = 0;
         let native = NonNull::new(unsafe {
             xr_video_open(
-                hal.raw_device().handle(),
-                hal.queue_family_index(),
+                raw,
+                family,
                 width,
                 height,
                 file.as_raw_fd(),
-                file.metadata()?.len().try_into()?,
+                bytes,
                 &mut duration,
             )
         })
@@ -92,6 +105,7 @@ impl Video {
             Self {
                 device: device.clone(),
                 native,
+                audio: unsafe { xr_audio_open(file.as_raw_fd(), bytes) },
                 controls,
                 last_display: None,
                 clock: None,
@@ -136,7 +150,8 @@ impl Video {
             v.finished = Some(State::Stopped);
             return Ok(false);
         }
-        if let Some(steps) = v.pending.take() {
+        let pending = v.pending.take();
+        if let Some(steps) = pending {
             let end = v
                 .duration
                 .map_or(i64::MAX, |d| (d.as_micros() as i64 - 1).max(0));
@@ -152,11 +167,19 @@ impl Video {
         }
         let paused = v.status() == 1 && self.clock.is_some();
         drop(v);
-        if let Some(last) = self.last_display.replace(time_ns)
-            && let Some(clock) = &mut self.clock
-            && !paused
-        {
-            *clock = clock.saturating_add(time_ns.saturating_sub(last).max(0) / 1000);
+        if pending.is_some() {
+            unsafe { xr_audio_reset(self.audio) };
+        }
+        // Each seek waits for the first actual video PTS before reanchoring PCM.
+        // The output clock and XrTime have independent epochs. Only use XR
+        // deltas for missing, unavailable, or already drained audio tracks.
+        let last = self.last_display.replace(time_ns).unwrap_or(time_ns);
+        let mut audio_active = false;
+        if let Some(clock) = &mut self.clock {
+            audio_active = unsafe { xr_audio_step(self.audio, paused.into(), clock) } != 0;
+            if !audio_active && !paused {
+                *clock = clock.saturating_add(time_ns.saturating_sub(last).max(0) / 1000);
+            }
         }
         let mut pts = 0;
         match unsafe {
@@ -174,6 +197,7 @@ impl Video {
                 self.position = Some(pts);
                 gallery_position(&self.controls, pts);
             }
+            2 if audio_active => {} // Keep the last image until output drains.
             2 => {
                 self.controls.0.input.lock().unwrap().finished = Some(State::Ended);
                 return Ok(false);
@@ -233,6 +257,7 @@ impl Video {
                     Ok(())
                 })?;
             }
+            unsafe { xr_audio_present(self.audio, self.position.unwrap(), predicted_ns) };
             self.submitted = true;
             Ok(true)
         })();
@@ -245,6 +270,7 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        unsafe { xr_audio_close(self.audio) };
         // A lost device has no further executing work.
         let _ = self.drain();
         unsafe { xr_video_close(self.native.as_ptr()) };

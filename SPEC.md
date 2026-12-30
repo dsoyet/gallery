@@ -106,3 +106,13 @@ gallery D:\Videos --animated --interval 1.5
 
 ## Look M6 / M7 Android 媒体接口
 保留 Windows DX12、D3D12VA、Surface 交接、零拷贝、性能和现有命令。新增隔离的 Android ARM64 库后端，接收本地文件及调用方唯一 wgpu 31.0.1 Vulkan Device/Queue，复用播放控制、调度、时间戳、暂停继续和 Seek。MediaCodec 硬解 → AHardwareBuffer → Vulkan → wgpu → OpenXR，按实际格式处理 YUV、外部所有权、Fence 和 GPU 完成释放。禁止 CPU 像素读写、软件解码及中间图像复制。供 Look 窗口及按预测姿态分眼渲染 VR180 复用，保持投影与裁剪约定。无需 Android 音频或动态缩略图。以短真机样本的实际画面、解码器、资源和同步日志及控制行为验收，记录能力阻塞与最小方案。Windows Release、单测、Clippy 及短播放回归须无明显退化。
+
+## Look M8–M10 Android 媒体接口
+
+在 61ae444 的 M6/M7 基础上增加以下能力。保留 Windows、独立 Android 应用和原有 Task 边界，保持 wgpu 31.0.1。使用 XR cb25255 提供的同一 Vulkan Device/Queue 和帧循环，不创建并行图形环境。不引入额外框架、无关依赖或权限。禁止软件视频解码、CPU 视频像素回读上传和不必要的 GPU 中间复制。
+
+- M8 正式 Video 独占一个视频会话和可选的独立 MediaCodec 音轨、AAudio 输出。沿用 Player 和微秒 PTS，优先按实际播放位置同步视频，明确时钟不可用时的处理。普通和 VR180 共用控制，暂停、恢复、Seek、结束、停止及失败清理一致。无音轨仍能播，Grid 不创建音频。不改 Windows WinMM，不新增空间音频、均衡器或多音轨选择。用定时闪光与音调、输出通路、位置和呈现日志量化误差与漂移，注明听感验证范围。
+- M9 向宿主提供独立静音采样接口。复用视频硬解、AHardwareBuffer 直接采样及 YCbCr 转换，单目标 GPU 缩放输出缓存纹理与实际 PTS，等待 GPU 完成再回收。Look 负责可见首张优先、有限异步调度与取消、缓存及每视频默认十张三秒轮换、静态与间隔配置。最多一个视频解码器，正式播放前释放采样会话，按 Start::At 的显示时间起播。用 Quest 混合目录、三种 Grid 和文件夹截图、Operator 选中 PTS、缓存及释放日志验收。
+- M10 共用视频路径处理硬件 AVC、HEVC Main/Main10 和 AV1。根据真实缓冲格式、有效裁剪、矩阵、范围、纹理尺寸和同步直接采样，保留可用十位输出，不做完整 HDR 系统。以 MediaCodec 能力查询和 Quest 短样本分别记录 Profile、Level、尺寸、帧率及实际 AHB/Vulkan 格式。覆盖 AVC 1080p60、HEVC 8/10 位和 AV1 8/10 位 4K60、HEVC 10 位普通与 VR180 8K30/60。记录首帧、解码与呈现速率、丢帧、重复、间隔分位、内存、回读上传与复制、音画偏差，区分视频帧和 XR 提交。硬件限制和不可测项如实记录，不降规格冒充通过。
+
+沿用 Look 串行无人值守真机流程，分阶段验收留档；CS64 Release、单测、Clippy、Grid、播放、VR180、Surface 归还和 D3D12VA 零拷贝短基准回归。无压力、耐久及专项调优。
