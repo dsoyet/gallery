@@ -4,7 +4,7 @@
 #include <math.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
-#include <media/NdkMediaExtractor.h>
+#include "xr_input.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/system_properties.h>
@@ -71,7 +71,7 @@ typedef struct {
     VkChromaLocation chroma_x, chroma_y;
     int32_t standard, color_range;
 
-    AMediaExtractor *extractor;
+    Input input;
     AMediaCodec *codec;
     AImageReader *reader;
     AImage *current;
@@ -189,15 +189,20 @@ static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesAN
 #define VIDEO_CONFIGURE_BUFFER configure_buffer
 #include "ycbcr.h"
 
-void xr_video_close(Video *v) {
+void xr_video_detach(Video *v) {
     for (int i = 0; i < 2; i++) vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
+    memset(v->framebuffer, 0, sizeof(v->framebuffer));
     release_image(v);
+}
+
+void xr_video_close(Video *v) {
+    xr_video_detach(v);
     clear_pipeline(v);
     vkDestroyRenderPass(v->device, v->pass, NULL);
     if (v->started) AMediaCodec_stop(v->codec);
     if (v->codec) AMediaCodec_delete(v->codec);
     if (v->reader) AImageReader_delete(v->reader);
-    if (v->extractor) AMediaExtractor_delete(v->extractor);
+    input_close(&v->input);
     if (v->thumbnail)
         LOG("thumb close decoded=%u rendered=%u", v->decoded, v->frames);
     else
@@ -239,7 +244,7 @@ static void color_aspects(Video *v, AMediaFormat *format) {
 }
 
 static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                         int fd, int64_t bytes, int64_t *duration, bool thumbnail) {
+                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration, bool thumbnail) {
     Video *v = calloc(1, sizeof(Video));
     if (!v) return NULL;
     v->device = device;
@@ -286,22 +291,21 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
         pass.pDependencies = &after_clear;
     }
     CHECK(vkCreateRenderPass(device, &pass, NULL, &v->pass));
-    v->extractor = AMediaExtractor_new();
-    REQUIRE(v->extractor);
-    MEDIA(AMediaExtractor_setDataSourceFd(v->extractor, fd, 0, bytes));
+    REQUIRE(input_open(&v->input, fd, bytes, source));
     const char *mime = NULL;
-    for (size_t i = 0; i < AMediaExtractor_getTrackCount(v->extractor); i++) {
-        format = AMediaExtractor_getTrackFormat(v->extractor, i);
+    for (size_t i = 0; i < AMediaExtractor_getTrackCount(v->input.extractor); i++) {
+        format = AMediaExtractor_getTrackFormat(v->input.extractor, i);
         REQUIRE(format);
         if (AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime) &&
             !strncmp(mime, "video/", 6)) {
-            MEDIA(AMediaExtractor_selectTrack(v->extractor, i));
+            MEDIA(AMediaExtractor_selectTrack(v->input.extractor, i));
             break;
         }
         AMediaFormat_delete(format);
         format = NULL;
     }
     REQUIRE(format);
+    if (source && !thumbnail) REQUIRE(input_buffer(&v->input, false));
     int width, height;
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) && width > 0);
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height) && height > 0);
@@ -344,13 +348,13 @@ fail:
 }
 
 Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                     int fd, int64_t bytes, int64_t *duration) {
-    return video_open(device, family, w, h, fd, bytes, duration, false);
+                     int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration) {
+    return video_open(device, family, w, h, fd, bytes, source, duration, false);
 }
 
 Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                         int fd, int64_t bytes, int64_t *duration) {
-    return video_open(device, family, w, h, fd, bytes, duration, true);
+                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration) {
+    return video_open(device, family, w, h, fd, bytes, source, duration, true);
 }
 
 // Synchronous AImage acquisition waits on the producer fence. The previously
@@ -423,10 +427,10 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
     }
     if (seek >= 0) {
         if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
-        MEDIA(AMediaExtractor_seekTo(v->extractor, seek, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC));
-        if (!v->thumbnail)
+        REQUIRE(input_seek(&v->input, seek));
+        if (!v->thumbnail && !v->input.packets)
             LOG("seek request_us=%lld sync_us=%lld", (long long)seek,
-                (long long)AMediaExtractor_getSampleTime(v->extractor));
+                (long long)AMediaExtractor_getSampleTime(v->input.extractor));
         *pending_seek = -1;
         v->seek_floor = seek;
         v->output = -1;
@@ -435,22 +439,7 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
     if (paused) return 0;
     if (v->drained && v->output < 0) return fresh ? 1 : 2;
     // Bounded non-blocking input for reference frames and codec startup.
-    for (int n = 0; n < 4 && !v->eos; n++) {
-        ssize_t index = AMediaCodec_dequeueInputBuffer(v->codec, 0);
-        if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) break;
-        REQUIRE(index >= 0);
-        size_t capacity;
-        uint8_t *data = AMediaCodec_getInputBuffer(v->codec, index, &capacity);
-        REQUIRE(data);
-        int64_t time = AMediaExtractor_getSampleTime(v->extractor);
-        v->eos = time < 0;
-        ssize_t size = v->eos ? 0 : AMediaExtractor_readSampleData(v->extractor, data, capacity);
-        REQUIRE(size >= 0 && (size_t)size <= capacity);
-        MEDIA(AMediaCodec_queueInputBuffer(v->codec, index, 0, size, v->eos ? 0 : time,
-                                           v->eos ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0));
-        v->queued = true;
-        if (!v->eos) AMediaExtractor_advance(v->extractor);
-    }
+    REQUIRE(input_feed(&v->input, v->codec, 4, &v->eos, &v->queued));
     // Keep the latest due frame and at most one future output. Drop an
     // overdue frame only when a newer eligible frame actually exists.
     ssize_t chosen = -1;
@@ -517,6 +506,10 @@ fail:
     return -1;
 }
 
+bool xr_video_starved(Video *v) {
+    return !v->waiting && v->output < 0 && !v->eos && input_empty(&v->input);
+}
+
 int xr_video_targets(Video *v, const VkImageView *targets) {
     for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
         vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
@@ -553,7 +546,7 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
     for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
         v->params.eye = stereo < 0 ? -1 : (i ^ stereo);
         memcpy(v->params.transform, matrices + 16 * i, sizeof(v->params.transform));
-        VkClearValue black = {.color = {.float32 = {0, 0, 0, 1}}};
+        VkClearValue black = {.color = {.float32 = {0, 0, 0, stereo < 0 ? 0.f : 1.f}}};
         VkRenderPassBeginInfo render = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                         .renderPass = v->pass, .framebuffer = v->framebuffer[i],
                                         .renderArea = {{0, 0}, v->size},

@@ -1,6 +1,8 @@
 //! Quest playback in the host's OpenXR frame loop. No private device or queue.
+mod stream;
 #[cfg(feature = "thumbnails")]
 pub mod thumbnail;
+pub use stream::{ReadAt, StreamOpen};
 
 use crate::{Controls, Player, Start, State, gallery_position};
 use anyhow::{Context, Result, ensure};
@@ -16,6 +18,7 @@ unsafe extern "C" {
         height: u32,
         fd: i32,
         bytes: i64,
+        source: *mut c_void,
         duration: &mut i64,
     ) -> *mut c_void;
     fn xr_video_step(
@@ -34,7 +37,9 @@ unsafe extern "C" {
         predicted_ns: i64,
     );
     fn xr_video_close(video: *mut c_void);
-    fn xr_audio_open(fd: i32, bytes: i64) -> *mut c_void;
+    fn xr_video_detach(video: *mut c_void);
+    fn xr_video_starved(video: *mut c_void) -> bool;
+    fn xr_audio_open(fd: i32, bytes: i64, source: *mut c_void) -> *mut c_void;
     fn xr_audio_reset(audio: *mut c_void);
     fn xr_audio_step(audio: *mut c_void, paused: i32, clock: &mut i64) -> i32;
     fn xr_audio_present(audio: *mut c_void, pts: i64, predicted_ns: i64);
@@ -43,10 +48,11 @@ unsafe extern "C" {
 
 pub struct Video {
     device: Device,
-    native: NonNull<c_void>,
+    native: *mut c_void,
+    stream: Option<stream::Stream>,
     audio: *mut c_void,
     #[cfg(feature = "thumbnails")]
-    _decoder: std::sync::MutexGuard<'static, ()>,
+    _decoder: Option<std::sync::MutexGuard<'static, ()>>,
     controls: Controls,
     last_display: Option<i64>,
     clock: Option<i64>,
@@ -95,6 +101,7 @@ impl Video {
                 height,
                 file.as_raw_fd(),
                 bytes,
+                std::ptr::null_mut(),
                 &mut duration,
             )
         })
@@ -110,10 +117,11 @@ impl Video {
             },
             Self {
                 device: device.clone(),
-                native,
-                audio: unsafe { xr_audio_open(file.as_raw_fd(), bytes) },
+                native: native.as_ptr(),
+                stream: None,
+                audio: unsafe { xr_audio_open(file.as_raw_fd(), bytes, std::ptr::null_mut()) },
                 #[cfg(feature = "thumbnails")]
-                _decoder: decoder,
+                _decoder: Some(decoder),
                 controls,
                 last_display: None,
                 clock: None,
@@ -125,6 +133,41 @@ impl Video {
                 },
                 submitted: false,
             },
+        ))
+    }
+
+    /// Start a nonblocking custom-input session. Immediately move the returned
+    /// opener to a worker and call StreamOpen::run there. Until then draw returns
+    /// false. Stop cancels pending reads and lets the worker reclaim the session.
+    pub fn open_stream(
+        start: Start,
+        device: &Device,
+        size: [u32; 2],
+    ) -> Result<(Player, Self, StreamOpen)> {
+        let Start::At(at) = start else {
+            anyhow::bail!("Android requires a time offset");
+        };
+        let (stream, opener) = stream::Stream::pair(device, size);
+        let controls = Controls::default();
+        Ok((
+            Player {
+                controls: controls.clone(),
+            },
+            Self {
+                device: device.clone(),
+                native: std::ptr::null_mut(),
+                stream: Some(stream),
+                audio: std::ptr::null_mut(),
+                #[cfg(feature = "thumbnails")]
+                _decoder: None,
+                controls,
+                last_display: None,
+                clock: None,
+                position: None,
+                seek: at.as_micros().min(i64::MAX as _) as i64,
+                submitted: false,
+            },
+            opener,
         ))
     }
 
@@ -158,6 +201,18 @@ impl Video {
             v.finished = Some(State::Stopped);
             return Ok(false);
         }
+        if let Some(stream) = &self.stream {
+            if let Some(ready) = stream.poll(self.native.is_null())? {
+                self.native = ready.native.as_ptr();
+                self.audio = ready.audio;
+                if ready.duration > 0 {
+                    v.duration = Some(Duration::from_micros(ready.duration as u64));
+                }
+            }
+            if self.native.is_null() {
+                return Ok(false);
+            }
+        }
         let pending = v.pending.take();
         if let Some(steps) = pending {
             let end = v
@@ -184,15 +239,17 @@ impl Video {
         let last = self.last_display.replace(time_ns).unwrap_or(time_ns);
         let mut audio_active = false;
         if let Some(clock) = &mut self.clock {
-            audio_active = unsafe { xr_audio_step(self.audio, paused.into(), clock) } != 0;
-            if !audio_active && !paused {
+            let hold =
+                paused || (self.stream.is_some() && unsafe { xr_video_starved(self.native) });
+            audio_active = unsafe { xr_audio_step(self.audio, hold.into(), clock) } != 0;
+            if !audio_active && !hold {
                 *clock = clock.saturating_add(time_ns.saturating_sub(last).max(0) / 1000);
             }
         }
         let mut pts = 0;
         match unsafe {
             xr_video_step(
-                self.native.as_ptr(),
+                self.native,
                 self.clock.unwrap_or(-1),
                 &mut self.seek,
                 paused.into(),
@@ -250,13 +307,13 @@ impl Video {
                 // Complete fallible Vulkan setup before switching this encoder
                 // to raw mode. A failed import leaves the host free to clear.
                 ensure!(
-                    xr_video_targets(self.native.as_ptr(), &views) == 1,
+                    xr_video_targets(self.native, &views) == 1,
                     "Vulkan framebuffer creation failed"
                 );
                 encoder.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
                     let cmd = hal.context("Expected fresh Vulkan encoder")?.raw_handle();
                     xr_video_draw(
-                        self.native.as_ptr(),
+                        self.native,
                         cmd,
                         &matrices,
                         stereo.map_or(-1, i32::from),
@@ -278,9 +335,17 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        if self.stream.is_some() {
+            if !self.native.is_null() {
+                let _ = self.drain();
+                // Release references to XR images before asynchronous teardown.
+                unsafe { xr_video_detach(self.native) };
+            }
+            return;
+        }
         unsafe { xr_audio_close(self.audio) };
         // A lost device has no further executing work.
         let _ = self.drain();
-        unsafe { xr_video_close(self.native.as_ptr()) };
+        unsafe { xr_video_close(self.native) };
     }
 }

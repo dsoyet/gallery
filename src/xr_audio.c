@@ -1,10 +1,9 @@
-// The XR owner services one local audio track with bounded, zero-timeout I/O.
-// Compressed packets and one partial PCM block stay owned by MediaCodec.
+// XR services one audio track with bounded zero-timeout codec/output I/O.
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <inttypes.h>
 #include <media/NdkMediaCodec.h>
-#include <media/NdkMediaExtractor.h>
+#include "xr_input.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +13,7 @@
 #define REQUIRE(test) do { if (!(test)) { LOG("Audio failed: %s", #test); return false; } } while (0)
 
 typedef struct {
-    AMediaExtractor *extractor;
+    Input input;
     AMediaFormat *track;
 
     AMediaCodec *codec;
@@ -44,7 +43,7 @@ static void release(Audio *a) {
     }
     if (a->started) AMediaCodec_stop(a->codec);
     if (a->codec) AMediaCodec_delete(a->codec);
-    *a = (Audio){.extractor = a->extractor, .track = a->track, .index = -1};
+    *a = (Audio){.input = a->input, .track = a->track, .index = -1};
 }
 
 void xr_audio_reset(Audio *a) {
@@ -57,25 +56,24 @@ void xr_audio_close(Audio *a) {
     if (!a) return;
     release(a);
     if (a->track) AMediaFormat_delete(a->track);
-    if (a->extractor) AMediaExtractor_delete(a->extractor);
+    input_close(&a->input);
     free(a);
     LOG("Audio close");
 }
 
-Audio *xr_audio_open(int fd, int64_t bytes) {
+Audio *xr_audio_open(int fd, int64_t bytes, AMediaDataSource *source) {
     Audio *a = calloc(1, sizeof(Audio));
     if (!a) return NULL;
     a->index = -1;
-    a->extractor = AMediaExtractor_new();
-    if (!a->extractor ||
-        AMediaExtractor_setDataSourceFd(a->extractor, fd, 0, bytes) != AMEDIA_OK) goto fail;
-    for (size_t i = 0; i < AMediaExtractor_getTrackCount(a->extractor); i++) {
+    if (!input_open(&a->input, fd, bytes, source)) goto fail;
+    for (size_t i = 0; i < AMediaExtractor_getTrackCount(a->input.extractor); i++) {
         const char *mime;
-        a->track = AMediaExtractor_getTrackFormat(a->extractor, i);
+        a->track = AMediaExtractor_getTrackFormat(a->input.extractor, i);
         if (!a->track) goto fail;
         if (AMediaFormat_getString(a->track, AMEDIAFORMAT_KEY_MIME, &mime) &&
             !strncmp(mime, "audio/", 6)) {
-            if (AMediaExtractor_selectTrack(a->extractor, i) != AMEDIA_OK) goto fail;
+            if (AMediaExtractor_selectTrack(a->input.extractor, i) != AMEDIA_OK) goto fail;
+            if (source && !input_buffer(&a->input, true)) goto fail;
             return a;
         }
         AMediaFormat_delete(a->track);
@@ -96,8 +94,7 @@ static bool begin(Audio *a, int64_t origin) {
     a->origin = a->clock = origin;
     a->progress = now_ns();
     // Allow preroll for overlapping codec frames. Trim to the video PTS below.
-    REQUIRE(AMediaExtractor_seekTo(a->extractor, origin > 100000 ? origin - 100000 : 0,
-                                   AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC) == AMEDIA_OK);
+    REQUIRE(input_seek(&a->input, origin > 100000 ? origin - 100000 : 0));
     a->codec = AMediaCodec_createDecoderByType(mime);
     REQUIRE(a->codec);
     char *name;
@@ -140,25 +137,6 @@ static bool output(Audio *a) {
     REQUIRE(result == AAUDIO_OK);
     LOG("AAudio rate=%d channels=%d encoding=%d device=%d capacity=%d", rate, channels, encoding,
         AAudioStream_getDeviceId(a->stream), AAudioStream_getBufferCapacityInFrames(a->stream));
-    return true;
-}
-
-static bool feed(Audio *a) {
-    for (int i = 0; i < 8 && !a->eof; i++) {
-        ssize_t index = AMediaCodec_dequeueInputBuffer(a->codec, 0);
-        if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) break;
-        REQUIRE(index >= 0);
-        size_t capacity;
-        uint8_t *data = AMediaCodec_getInputBuffer(a->codec, index, &capacity);
-        REQUIRE(data);
-        int64_t pts = AMediaExtractor_getSampleTime(a->extractor);
-        a->eof = pts < 0;
-        ssize_t bytes = a->eof ? 0 : AMediaExtractor_readSampleData(a->extractor, data, capacity);
-        REQUIRE(bytes >= 0 && (size_t)bytes <= capacity);
-        REQUIRE(AMediaCodec_queueInputBuffer(a->codec, index, 0, bytes, a->eof ? 0 : pts,
-                        a->eof ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0) == AMEDIA_OK);
-        if (!a->eof) AMediaExtractor_advance(a->extractor);
-    }
     return true;
 }
 
@@ -260,6 +238,7 @@ static bool update(Audio *a) {
             a->clock = a->origin + position * 1000000 / a->rate;
         }
     }
+    if (input_empty(&a->input)) a->progress = a->mono;
     REQUIRE(a->mono - a->progress < 2000000000);
     return true;
 }
@@ -285,7 +264,7 @@ int xr_audio_step(Audio *a, int paused, int64_t *clock) {
         return 1;
     }
     if (!a->codec && !begin(a, *clock)) goto finish;
-    if (!feed(a) || !play(a) || !update(a)) goto finish;
+    if (!input_feed(&a->input, a->codec, 8, &a->eof, NULL) || !play(a) || !update(a)) goto finish;
     *clock = a->clock;
     if (!a->eos || a->index >= 0 || a->played < a->written) return 1;
     LOG("Audio drained played=%" PRId64 " written=%" PRId64, a->played, a->written);

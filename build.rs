@@ -101,6 +101,8 @@ fn android() {
     let bin = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
     println!("cargo:rerun-if-changed=src/xr.c");
     println!("cargo:rerun-if-changed=src/xr_audio.c");
+    println!("cargo:rerun-if-changed=src/xr_input.c");
+    println!("cargo:rerun-if-changed=src/xr_input.h");
     println!("cargo:rerun-if-changed=android/src/ycbcr.h");
     cc::Build::new()
         .compiler(bin.join("clang"))
@@ -112,6 +114,7 @@ fn android() {
         .include("android/src")
         .file("src/xr.c")
         .file("src/xr_audio.c")
+        .file("src/xr_input.c")
         .compile("xr_video");
     for lib in ["mediandk", "aaudio", "android", "vulkan", "log"] {
         println!("cargo:rustc-link-lib={lib}");

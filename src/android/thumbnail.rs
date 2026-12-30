@@ -28,6 +28,7 @@ unsafe extern "C" {
         height: u32,
         fd: i32,
         bytes: i64,
+        source: *mut c_void,
         duration: &mut i64,
     ) -> *mut c_void;
     fn xr_thumbnail_target(video: *mut c_void, target: vk::ImageView) -> i32;
@@ -106,6 +107,40 @@ impl Sampler {
         [width, height]: [u32; 2],
         cancel: &AtomicBool,
     ) -> Result<Vec<Option<Picture>>> {
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len().try_into()?;
+        self.decode(
+            (file.as_raw_fd(), bytes, None),
+            first,
+            frames,
+            [width, height],
+            cancel,
+        )
+    }
+
+    /// Custom compressed input. Call on a JVM-attached Grid worker.
+    pub fn sample_stream(
+        &self,
+        reader: std::sync::Arc<dyn super::ReadAt>,
+        first: usize,
+        frames: usize,
+        size: [u32; 2],
+        cancel: &std::sync::Arc<AtomicBool>,
+    ) -> Result<Vec<Option<Picture>>> {
+        let source = super::stream::Source::new(reader, cancel.clone(), Default::default())?;
+        let result = self.decode((-1, 0, Some(&source)), first, frames, size, cancel);
+        ensure!(!source.failed(), "Thumbnail read failed");
+        result
+    }
+
+    fn decode(
+        &self,
+        (fd, bytes, source): (i32, i64, Option<&super::stream::Source>),
+        first: usize,
+        frames: usize,
+        [width, height]: [u32; 2],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Option<Picture>>> {
         ensure!(!self.stopped(cancel), "Cancelled");
         let _slot = lock_decoder();
         ensure!(!self.stopped(cancel), "Cancelled");
@@ -118,7 +153,6 @@ impl Sampler {
             "Invalid thumbnail request"
         );
         let (device, family) = vulkan(&self.device)?;
-        let file = File::open(path)?;
         let mut duration = 0;
         let native = NonNull::new(unsafe {
             xr_thumbnail_open(
@@ -126,8 +160,9 @@ impl Sampler {
                 family,
                 width,
                 height,
-                file.as_raw_fd(),
-                file.metadata()?.len().try_into()?,
+                fd,
+                bytes,
+                source.map_or(std::ptr::null_mut(), |s| s.ptr()),
                 &mut duration,
             )
         })

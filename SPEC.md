@@ -116,3 +116,6 @@ gallery D:\Videos --animated --interval 1.5
 - M10 共用视频路径处理硬件 AVC、HEVC Main/Main10 和 AV1。根据真实缓冲格式、有效裁剪、矩阵、范围、纹理尺寸和同步直接采样，保留可用十位输出，不做完整 HDR 系统。以 MediaCodec 能力查询和 Quest 短样本分别记录 Profile、Level、尺寸、帧率及实际 AHB/Vulkan 格式。覆盖 AVC 1080p60、HEVC 8/10 位和 AV1 8/10 位 4K60、HEVC 10 位普通与 VR180 8K30/60。记录首帧、解码与呈现速率、丢帧、重复、间隔分位、内存、回读上传与复制、音画偏差，区分视频帧和 XR 提交。硬件限制和不可测项如实记录，不降规格冒充通过。
 
 沿用 Look 串行无人值守真机流程，分阶段验收留档；CS64 Release、单测、Clippy、Grid、播放、VR180、Surface 归还和 D3D12VA 零拷贝短基准回归。无压力、耐久及专项调优。
+
+## Look M14 网络媒体输入
+Android 保留本地文件快速路径，增加只读随机媒体输入（长度、按偏移读取、取消、错误），播放和缩略图可共享此接口。通过 Media NDK 数据源在工作线程解复用压缩字节，限制缓存并处理 Seek、超时、中断及退出。不预下载整个视频。保持 MediaCodec、AHardwareBuffer、Vulkan、AAudio 和单设备直接采样，wgpu 31.0.1。Windows 原有接口、性能与零拷贝保持。用 Look 在 Quest 3 验证 SMB 普通视频、VR180、动态缩略图 PTS、暂停继续、Seek、同步、断连及 4K60/8K60 Main10 短播，记录首帧、吞吐、帧率、丢帧、缓冲和复制边界，区分网络与解码瓶颈。
