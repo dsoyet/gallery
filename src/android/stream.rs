@@ -20,6 +20,8 @@ pub trait ReadAt: Send + Sync + 'static {
 
 type Ptr = *mut c_void;
 unsafe extern "C" {
+    fn xr_video_buffer(video: Ptr) -> bool;
+    fn xr_audio_buffer(audio: Ptr) -> bool;
     fn AMediaDataSource_new() -> Ptr;
     fn AMediaDataSource_setUserdata(source: Ptr, user: Ptr);
     fn AMediaDataSource_setReadAt(
@@ -51,7 +53,7 @@ impl Source {
         failed: Arc<AtomicBool>,
     ) -> Result<Self> {
         let size = reader.size().try_into()?;
-        ensure!(size > 0, "Empty media source");
+        ensure!(size > 0, DecoderErrorKind::Read.error());
         let mut data = Box::new(ContextData {
             reader,
             size,
@@ -59,7 +61,8 @@ impl Source {
             failed,
         });
         unsafe {
-            let ptr = NonNull::new(AMediaDataSource_new()).context("MediaDataSource allocation")?;
+            let ptr = NonNull::new(AMediaDataSource_new())
+                .context(DecoderErrorKind::Resources.error())?;
             AMediaDataSource_setUserdata(ptr.as_ptr(), (&raw mut *data).cast());
             AMediaDataSource_setReadAt(ptr.as_ptr(), read);
             AMediaDataSource_setGetSize(ptr.as_ptr(), length);
@@ -130,7 +133,7 @@ pub(super) struct Ready {
 unsafe impl Send for Ready {}
 
 pub(super) struct Stream {
-    ready: mpsc::Receiver<Ready>,
+    ready: mpsc::Receiver<Result<Ready>>,
     _release: mpsc::Sender<()>,
     cancel: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -139,7 +142,7 @@ pub(super) struct Stream {
 /// Run on a dedicated JVM-attached worker. Holds the shared decoder slot
 /// through playback, including cancellation and any asynchronous teardown.
 pub struct StreamOpen {
-    ready: mpsc::Sender<Ready>,
+    ready: mpsc::Sender<Result<Ready>>,
     release: mpsc::Receiver<()>,
     cancel: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -174,13 +177,15 @@ impl Stream {
     pub(super) fn poll(&self, opening: bool) -> Result<Option<Ready>> {
         ensure!(
             !self.failed.load(Ordering::Relaxed),
-            "Media source read failed"
+            DecoderErrorKind::Read.error()
         );
         if opening {
             match self.ready.try_recv() {
-                Ok(handles) => return Ok(Some(handles)),
+                Ok(handles) => return handles.map(Some),
                 Err(mpsc::TryRecvError::Empty) => (),
-                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("Media source open failed"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    anyhow::bail!(DecoderErrorKind::Read.error())
+                }
             }
         }
         Ok(None)
@@ -199,25 +204,58 @@ impl StreamOpen {
     }
 
     pub fn run(self, reader: Arc<dyn ReadAt>) -> Result<()> {
-        let (raw, family) = vulkan(&self.device)?;
         let source = |reader| Source::new(reader, self.cancel.clone(), self.failed.clone());
         let video_input = source(reader.clone())?;
         let audio_input = source(reader)?;
+        self.run_inputs(-1, 0, video_input.ptr(), audio_input.ptr())
+    }
+
+    /// Share a single local descriptor with the two independent extractors.
+    /// Run on the same kind of attached worker as a custom input. Keep the
+    /// fast fd path; never stage file data in a Rust buffer.
+    pub fn run_local(self, path: &Path) -> Result<()> {
+        let file = File::open(path).context(DecoderErrorKind::Read.error())?;
+        let bytes = file
+            .metadata()
+            .context(DecoderErrorKind::Read.error())?
+            .len()
+            .try_into()?;
+        self.run_inputs(
+            file.as_raw_fd(),
+            bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+
+    fn run_inputs(self, fd: i32, bytes: i64, video_input: Ptr, audio_input: Ptr) -> Result<()> {
+        self.serve(fd, bytes, video_input, audio_input)
+            .inspect_err(|error| {
+                if let Some(detail) = error.downcast_ref::<DecoderError>() {
+                    let _ = self
+                        .ready
+                        .send(Err(detail.or_message("Video stream initialization failed")));
+                }
+            })
+    }
+
+    fn serve(&self, fd: i32, bytes: i64, video_input: Ptr, audio_input: Ptr) -> Result<()> {
+        let (raw, family) = vulkan(&self.device).context(DecoderErrorKind::Vulkan.error())?;
         #[cfg(feature = "thumbnails")]
-        let _slot = thumbnail::lock_decoder();
+        let _slot = thumbnail::reserve_decoder(|| self.cancelled().load(Ordering::Acquire))?;
         ensure!(!self.cancel.load(Ordering::Relaxed), "Cancelled");
         let [width, height] = self.size;
         let mut duration = 0;
-        let mut rejected = DecoderRejected::default();
+        let mut rejected = DecoderError::default();
         unsafe {
             let native = NonNull::new(xr_video_open(
                 raw,
                 family,
                 width,
                 height,
-                -1,
-                0,
-                video_input.ptr(),
+                fd,
+                bytes,
+                video_input,
                 &mut duration,
                 &mut rejected,
             ))
@@ -225,15 +263,24 @@ impl StreamOpen {
             let audio = if self.cancel.load(Ordering::Relaxed) {
                 std::ptr::null_mut()
             } else {
-                xr_audio_open(-1, 0, audio_input.ptr())
+                xr_audio_open(fd, bytes, audio_input)
             };
+            // Only the asynchronous file path needs this here. Custom
+            // sources already started their packet workers during open.
+            if fd >= 0
+                && !self.cancelled().load(Ordering::Acquire)
+                && !(xr_video_buffer(native.as_ptr()) && xr_audio_buffer(audio))
+            {
+                xr_video_close(native.as_ptr(), audio);
+                anyhow::bail!(DecoderErrorKind::Resources.error());
+            }
             if self
                 .ready
-                .send(Ready {
+                .send(Ok(Ready {
                     native,
                     audio,
                     duration,
-                })
+                }))
                 .is_ok()
             {
                 let _ = self.release.recv();

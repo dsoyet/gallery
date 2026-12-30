@@ -1,5 +1,5 @@
-// Local extractors use the original fd and codec input buffers directly.
-// For custom input only, bounded compressed packets bridge the blocking NDK
+// Local extractors use the original fd. For custom input and asynchronous
+// local playback, bounded compressed packets bridge the blocking NDK
 // extractor and the render thread. The worker alone touches the extractor.
 #pragma once
 #include <media/NdkMediaCodec.h>
@@ -12,6 +12,7 @@ typedef struct Packets Packets;
 typedef struct {
     AMediaExtractor *extractor;
     Packets *packets;
+    int32_t codec_error;
 } Input;
 
 bool input_open(Input *input, int fd, int64_t bytes, AMediaDataSource *source);

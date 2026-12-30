@@ -41,12 +41,81 @@ impl std::fmt::Display for DecoderRejected {
 
 impl std::error::Error for DecoderRejected {}
 
-impl DecoderRejected {
+/// The failed operation, shared by thumbnails, local files and streams.
+/// A failed configuration alone does not establish a hardware limit.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum DecoderErrorKind {
+    #[default]
+    Init,
+    Unsupported,
+    Resources,
+    Busy,
+    Ahb,
+    Vulkan,
+    Read,
+}
+
+impl DecoderErrorKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Init => "Decoder failed",
+            Self::Unsupported => "Unsupported video format",
+            Self::Resources => "Insufficient decoder resources",
+            Self::Busy => "Decoder busy",
+            Self::Ahb => "Hardware buffer unavailable",
+            Self::Vulkan => "Vulkan video unavailable",
+            Self::Read => "Video read failed",
+        }
+    }
+
+    fn error(self) -> DecoderError {
+        DecoderError {
+            kind: self,
+            ..Default::default()
+        }
+    }
+}
+
+/// Inspect with anyhow::Error::downcast_ref. Zero denotes unknown dimensions
+/// or the absence of a native error code. Configure errors also retain the
+/// original DecoderRejected cause.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct DecoderError {
+    pub kind: DecoderErrorKind,
+    pub width: i32,
+    pub height: i32,
+    pub status: i32,
+    configure: bool,
+}
+
+impl std::fmt::Display for DecoderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind.label())?;
+        if self.width > 0 && self.height > 0 {
+            write!(f, " {}x{}", self.width, self.height)?;
+        }
+        if self.status != 0 {
+            write!(f, " (status {})", self.status)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DecoderError {}
+
+impl DecoderError {
     fn or_message(self, fallback: &'static str) -> anyhow::Error {
-        if self.status == 0 {
-            anyhow::Error::msg(fallback)
+        if self.configure {
+            anyhow::Error::new(DecoderRejected {
+                width: self.width,
+                height: self.height,
+                status: self.status,
+            })
+            .context(self)
         } else {
-            self.into()
+            anyhow::Error::msg(fallback).context(self)
         }
     }
 }
@@ -61,7 +130,7 @@ unsafe extern "C" {
         bytes: i64,
         source: *mut c_void,
         duration: &mut i64,
-        rejected: &mut DecoderRejected,
+        rejected: &mut DecoderError,
     ) -> *mut c_void;
     fn xr_video_step(
         video: *mut c_void,
@@ -81,6 +150,7 @@ unsafe extern "C" {
         gpu_us: i64,
     );
     fn xr_video_close(video: *mut c_void, audio: *mut c_void);
+    fn xr_video_error(video: *mut c_void) -> DecoderError;
     fn xr_video_detach(video: *mut c_void);
     fn xr_video_starved(video: *mut c_void) -> bool;
     fn xr_audio_open(fd: i32, bytes: i64, source: *mut c_void) -> *mut c_void;
@@ -89,6 +159,7 @@ unsafe extern "C" {
         audio: *mut c_void,
         request: i64,
         scrubbing: bool,
+        preview: bool,
         input_us: i64,
         pts: &mut i64,
     ) -> i32;
@@ -100,6 +171,7 @@ pub struct Video {
     device: Device,
     native: *mut c_void,
     stream: Option<stream::Stream>,
+    xr_queue: Option<wgpu::Queue>,
     audio: *mut c_void,
     #[cfg(feature = "thumbnails")]
     _decoder: Option<std::sync::MutexGuard<'static, ()>>,
@@ -141,13 +213,17 @@ impl Video {
         let Start::At(at) = start else {
             anyhow::bail!("Android requires a time offset, not FFmpeg stream ticks");
         };
-        let (raw, family) = vulkan(device)?;
-        let file = File::open(path)?;
-        let bytes = file.metadata()?.len().try_into()?;
+        let (raw, family) = vulkan(device).context(DecoderErrorKind::Vulkan.error())?;
+        let file = File::open(path).context(DecoderErrorKind::Read.error())?;
+        let bytes = file
+            .metadata()
+            .context(DecoderErrorKind::Read.error())?
+            .len()
+            .try_into()?;
         let mut duration = 0;
-        let mut rejected = DecoderRejected::default();
+        let mut rejected = DecoderError::default();
         #[cfg(feature = "thumbnails")]
-        let decoder = thumbnail::lock_decoder();
+        let decoder = thumbnail::reserve_decoder(|| false)?;
         let native = NonNull::new(unsafe {
             xr_video_open(
                 raw,
@@ -175,6 +251,7 @@ impl Video {
                 device: device.clone(),
                 native: native.as_ptr(),
                 stream: None,
+                xr_queue: None,
                 audio: unsafe { xr_audio_open(file.as_raw_fd(), bytes, std::ptr::null_mut()) },
                 #[cfg(feature = "thumbnails")]
                 _decoder: Some(decoder),
@@ -217,6 +294,7 @@ impl Video {
                 device: device.clone(),
                 native: std::ptr::null_mut(),
                 stream: Some(stream),
+                xr_queue: None,
                 audio: std::ptr::null_mut(),
                 #[cfg(feature = "thumbnails")]
                 _decoder: None,
@@ -233,6 +311,15 @@ impl Video {
             },
             opener,
         ))
+    }
+
+    /// Use the runtime queue with an asynchronous opener. On a missed GPU
+    /// deadline keep the worker's lease until the queue signals completion.
+    pub fn with_xr_queue(mut self, queue: &wgpu::Queue) -> Self {
+        if self.stream.is_some() {
+            self.xr_queue = Some(queue.clone());
+        }
+        self
     }
 
     /// Send terminal states to the host once, then dispose the video.
@@ -255,8 +342,12 @@ impl Video {
     fn drain(&mut self) -> Result<()> {
         if self.submitted {
             self.device
-                .poll(PollType::wait_indefinitely())
-                .context("Vulkan submission fence")?;
+                .poll(PollType::Wait {
+                    submission_index: None,
+                    timeout: self.xr_queue.as_ref().map(|_| Duration::from_millis(50)),
+                })
+                .context("Vulkan submission fence")
+                .context(DecoderErrorKind::Vulkan.error())?;
             self.submitted = false;
         }
         Ok(())
@@ -298,7 +389,7 @@ impl Video {
         }
         ensure!(
             unsafe { surface::xr_video_pass(self.native, surface) } != 0,
-            "Unsupported video target"
+            unsafe { xr_video_error(self.native) }
         );
         let mut request = self.last_display.is_none() && self.seek >= 0;
         let mut issued = None;
@@ -327,11 +418,14 @@ impl Video {
                     self.audio,
                     if request { self.seek } else { -1 },
                     self.scrubbing,
+                    self.generation == 1 && surface == vk::Format::UNDEFINED && issued.is_none(),
                     issued.map_or(-1, |t| t.elapsed().as_micros() as i64),
                     &mut pts,
                 )
             };
-            ensure!(status >= 0, "Android seek failed (see GalleryXR)");
+            // The worker still owns decoder_error on a host-side timeout.
+            ensure!(status != -2, DecoderErrorKind::Busy.error());
+            ensure!(status >= 0, unsafe { xr_video_error(self.native) });
             if status > 0 {
                 self.presented = Some(pts);
                 self.position = Some(pts);
@@ -378,7 +472,7 @@ impl Video {
                 self.controls.0.input.lock().unwrap().finished = Some(State::Ended);
                 return Ok(false);
             }
-            _ => anyhow::bail!("MediaCodec/AHardwareBuffer import failed (see GalleryXR)"),
+            _ => anyhow::bail!(unsafe { xr_video_error(self.native) }),
         }
         Ok(self.position.is_some())
     }
@@ -444,7 +538,7 @@ impl Video {
                 // to raw mode. A failed import leaves the host free to clear.
                 ensure!(
                     xr_video_targets(self.native, &views) == 1,
-                    "Vulkan framebuffer creation failed"
+                    xr_video_error(self.native)
                 );
                 encoder.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
                     let cmd = hal.context("Expected fresh Vulkan encoder")?.raw_handle();
@@ -478,7 +572,13 @@ impl Drop for Video {
     fn drop(&mut self) {
         if self.stream.is_some() {
             if !self.native.is_null() {
-                let _ = self.drain();
+                if self.drain().is_err()
+                    && let Some(queue) = self.xr_queue.take()
+                {
+                    let lease = self.stream.take();
+                    queue.on_submitted_work_done(move || drop(lease));
+                    return;
+                }
                 // Release references to XR images before asynchronous teardown.
                 unsafe { xr_video_detach(self.native) };
             }

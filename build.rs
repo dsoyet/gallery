@@ -108,6 +108,14 @@ fn android() {
     println!("cargo:rerun-if-changed=android/src/ycbcr.h");
     cc::Build::new()
         .compiler(bin.join("clang"))
+        .define(
+            "XR_STARTUP_TEST",
+            if env::var_os("CARGO_FEATURE_XR_STARTUP_TEST").is_some() {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .archiver(bin.join("llvm-ar"))
         .flag("--target=aarch64-linux-android29")
         .flag("-std=c17")

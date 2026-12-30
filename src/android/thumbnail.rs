@@ -1,7 +1,9 @@
 //! Silent sparse sampling on a Grid worker. Only the XR thread submits to
 //! the Vulkan queue bound to the OpenXR session.
-use super::{DecoderRejected, vulkan, xr_video_close, xr_video_step};
-use crate::schedule::{BATCH, PREVIEWS, sample_us};
+use super::{
+    DecoderError, DecoderErrorKind, vulkan, xr_video_close, xr_video_error, xr_video_step,
+};
+use crate::schedule::{BATCH, PREVIEWS, batch_len, sample_us};
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use std::{
@@ -21,6 +23,8 @@ use std::{
 use wgpu::{hal::api::Vulkan, *};
 
 unsafe extern "C" {
+    #[cfg(feature = "xr-startup-test")]
+    fn xr_thumbnail_trace(stage: u32, value: u64);
     fn xr_thumbnail_open(
         device: vk::Device,
         family: u32,
@@ -30,26 +34,50 @@ unsafe extern "C" {
         bytes: i64,
         source: *mut c_void,
         duration: &mut i64,
-        rejected: &mut DecoderRejected,
+        rejected: &mut DecoderError,
     ) -> *mut c_void;
     fn xr_thumbnail_target(video: *mut c_void, target: vk::ImageView) -> i32;
     fn xr_thumbnail_draw(video: *mut c_void, cmd: vk::CommandBuffer, eye: i32);
+    fn xr_thumbnail_segment(video: *mut c_void, lower_us: i64);
+    fn xr_thumbnail_detach_input(video: *mut c_void);
 }
 
-pub(super) fn lock_decoder() -> MutexGuard<'static, ()> {
-    static SLOT: Mutex<()> = Mutex::new(());
-    SLOT.lock().unwrap_or_else(|e| e.into_inner())
+static SLOT: Mutex<()> = Mutex::new(());
+
+static RETIRING: AtomicBool = AtomicBool::new(false);
+
+// Only Grid and open workers wait. A cancelled request must never create
+// another codec once the retiring owner releases the slot.
+pub(super) fn reserve_decoder(cancelled: impl Fn() -> bool) -> Result<MutexGuard<'static, ()>> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        ensure!(!cancelled(), "Cancelled");
+        match SLOT.try_lock() {
+            Ok(slot) if !RETIRING.load(Ordering::Acquire) => return Ok(slot),
+            Err(std::sync::TryLockError::Poisoned(_)) => bail!(DecoderErrorKind::Init.error()),
+            _ => {}
+        }
+        ensure!(Instant::now() < deadline, DecoderErrorKind::Busy.error());
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 struct Decoder {
     native: NonNull<c_void>,
     // Keep the attachment alive until its VkFramebuffer is destroyed.
     target: Option<TextureView>,
+    retiring: bool,
 }
+// A timed-out decoder moves exclusively to its submission completion
+// callback. Nobody touches the native handles in the meantime.
+unsafe impl Send for Decoder {}
 
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { xr_video_close(self.native.as_ptr(), std::ptr::null_mut()) }
+        if self.retiring {
+            RETIRING.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -68,6 +96,7 @@ pub struct Sampler {
     queue: Queue,
     pending: Mutex<Option<Submission>>,
     closed: AtomicBool,
+    segment_sync: bool,
 }
 
 impl Sampler {
@@ -77,7 +106,15 @@ impl Sampler {
             queue: queue.clone(),
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
+            segment_sync: false,
         }
+    }
+
+    /// Prefer the preceding sync sample only inside its own time slice.
+    /// Static and short-GOP fallback requests retain the exact target.
+    pub fn with_segment_sync(mut self) -> Self {
+        self.segment_sync = true;
+        self
     }
 
     /// Call from the XR frame loop even when Grid needs no redraw.
@@ -91,7 +128,15 @@ impl Sampler {
     /// After dropping any active player, stop sampling before tearing down XR.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        drop(lock_decoder());
+        if let Err(e) = self.device.poll(PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(2)),
+        }) {
+            eprintln!("GPU drain pending during shutdown: {e}");
+        }
+        if let Err(e) = reserve_decoder(|| false) {
+            eprintln!("Video decoder retirement pending: {e}");
+        }
     }
 
     fn stopped(&self, cancel: &AtomicBool) -> bool {
@@ -108,15 +153,32 @@ impl Sampler {
         [width, height]: [u32; 2],
         cancel: &AtomicBool,
     ) -> Result<Vec<Option<Picture>>> {
-        let file = File::open(path)?;
-        let bytes = file.metadata()?.len().try_into()?;
-        self.decode(
-            (file.as_raw_fd(), bytes, None),
-            first,
+        self.sample_range(
+            path,
+            first..first.saturating_add(batch_len(first, frames)),
             frames,
             [width, height],
             cancel,
         )
+    }
+
+    /// Combine at most two contiguous batches when the scheduler has spare
+    /// capacity. The cover remains independent of all later sampling.
+    pub fn sample_range(
+        &self,
+        path: &Path,
+        range: std::ops::Range<usize>,
+        frames: usize,
+        size: [u32; 2],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Option<Picture>>> {
+        let file = File::open(path).context(DecoderErrorKind::Read.error())?;
+        let bytes = file
+            .metadata()
+            .context(DecoderErrorKind::Read.error())?
+            .len()
+            .try_into()?;
+        self.decode((file.as_raw_fd(), bytes, None), range, frames, size, cancel)
     }
 
     /// Custom compressed input. Call on a JVM-attached Grid worker.
@@ -129,33 +191,47 @@ impl Sampler {
         cancel: &std::sync::Arc<AtomicBool>,
     ) -> Result<Vec<Option<Picture>>> {
         let source = super::stream::Source::new(reader, cancel.clone(), Default::default())?;
-        let result = self.decode((-1, 0, Some(&source)), first, frames, size, cancel);
-        ensure!(!source.failed(), "Thumbnail read failed");
+        let result = self.decode(
+            (-1, 0, Some(&source)),
+            first..first.saturating_add(batch_len(first, frames)),
+            frames,
+            size,
+            cancel,
+        );
+        ensure!(!source.failed(), DecoderErrorKind::Read.error());
         result
     }
 
     fn decode(
         &self,
         (fd, bytes, source): (i32, i64, Option<&super::stream::Source>),
-        first: usize,
+        range: std::ops::Range<usize>,
         frames: usize,
         [width, height]: [u32; 2],
         cancel: &AtomicBool,
     ) -> Result<Vec<Option<Picture>>> {
         ensure!(!self.stopped(cancel), "Cancelled");
-        let _slot = lock_decoder();
+        #[cfg(feature = "xr-startup-test")]
+        let queued = Instant::now();
+        let _slot = reserve_decoder(|| self.stopped(cancel))?;
+        #[cfg(feature = "xr-startup-test")]
+        unsafe {
+            xr_thumbnail_trace(0, queued.elapsed().as_micros() as u64)
+        };
         ensure!(!self.stopped(cancel), "Cancelled");
         let limit = self.device.limits().max_texture_dimension_2d;
         ensure!(
-            first < frames
+            !range.is_empty()
+                && range.end <= frames
+                && range.len() <= if range.start == 0 { 1 } else { 2 * BATCH }
                 && frames <= PREVIEWS
                 && (1..=limit).contains(&width)
                 && (1..=limit).contains(&height),
             "Invalid thumbnail request"
         );
-        let (device, family) = vulkan(&self.device)?;
+        let (device, family) = vulkan(&self.device).context(DecoderErrorKind::Vulkan.error())?;
         let mut duration = 0;
-        let mut rejected = DecoderRejected::default();
+        let mut rejected = DecoderError::default();
         let native = NonNull::new(unsafe {
             xr_thumbnail_open(
                 device,
@@ -170,27 +246,29 @@ impl Sampler {
             )
         })
         .ok_or_else(|| rejected.or_message("Thumbnail decoder unavailable"))?;
-        let mut decoder = Decoder {
+        let mut decoder = Some(Decoder {
             native,
             target: None,
-        };
-        let end = if first == 0 {
-            1
-        } else {
-            (first + BATCH).min(frames)
-        };
-        let mut pictures = Vec::with_capacity(end - first);
-        for index in first..end {
+            retiring: false,
+        });
+        let mut pictures = Vec::with_capacity(range.len());
+        for index in range {
             if index > 0 && duration <= 0 {
                 pictures.push(None);
                 continue;
             }
             let mut seek = sample_us(duration, index, frames);
+            if self.segment_sync && frames > 1 && duration > 0 {
+                let lower = (i128::from(duration) * index as i128 / frames as i128) as i64;
+                unsafe { xr_thumbnail_segment(native.as_ptr(), lower) };
+            }
             let mut pts = 0;
             let deadline = Instant::now() + Duration::from_secs(4);
             let picture = loop {
                 ensure!(!self.stopped(cancel), "Cancelled");
-                ensure!(Instant::now() < deadline, "Thumbnail decode timeout");
+                if Instant::now() >= deadline {
+                    return Err(rejected.or_message("Thumbnail decode timeout"));
+                }
                 match unsafe { xr_video_step(native.as_ptr(), -1, &mut seek, 0, &mut pts) } {
                     0 => thread::sleep(Duration::from_millis(1)),
                     1 => {
@@ -198,7 +276,7 @@ impl Sampler {
                         break Some(Picture { view, pts_us: pts });
                     }
                     2 => break None,
-                    _ => bail!("Thumbnail decode or AHB import failed"),
+                    _ => bail!(unsafe { xr_video_error(native.as_ptr()) }),
                 }
             };
             pictures.push(picture);
@@ -208,7 +286,7 @@ impl Sampler {
 
     fn render(
         &self,
-        decoder: &mut Decoder,
+        lease: &mut Option<Decoder>,
         width: u32,
         height: u32,
         cancel: &AtomicBool,
@@ -233,6 +311,7 @@ impl Sampler {
             format: Some(srgb),
             ..Default::default()
         });
+        let decoder = lease.as_mut().unwrap();
         let video = decoder.native.as_ptr();
         // Establish initialized contents and COLOR_ATTACHMENT_OPTIMAL in
         // wgpu's tracker. The raw pass starts and ends in that same layout.
@@ -257,7 +336,7 @@ impl Sampler {
                 .raw_handle();
             ensure!(
                 xr_thumbnail_target(video, handle) == 1,
-                "Thumbnail framebuffer failed"
+                xr_video_error(video)
             );
             decoder.target = Some(target);
             draw.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
@@ -267,28 +346,55 @@ impl Sampler {
             })?;
         }
         let (done, rx) = mpsc::channel();
+        #[cfg(feature = "xr-startup-test")]
+        let queued = Instant::now();
         *self.pending.lock().unwrap() = Some(Submission {
             commands: [init.finish(), draw.finish()],
             done,
         });
         // Cancellation can race with submit. Withdraw only unsubmitted work.
         // Once submitted, always wait for the fence before releasing the AHB.
+        let deadline = Instant::now() + Duration::from_secs(4);
         let index = loop {
             match rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(result) => break result.context("Thumbnail submission failed")?,
-                Err(mpsc::RecvTimeoutError::Timeout) if !self.stopped(cancel) => {}
+                Ok(result) => break result.context(DecoderErrorKind::Vulkan.error())?,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if !self.stopped(cancel) && Instant::now() < deadline => {}
                 Err(_) => {
                     if self.pending.lock().unwrap().take().is_some() {
+                        ensure!(self.stopped(cancel), DecoderErrorKind::Vulkan.error());
                         bail!("Cancelled");
                     }
-                    break rx.recv()?.context("Thumbnail submission failed")?;
+                    // submit() holds the same mutex through send(), so the
+                    // result is already available if we didn't withdraw it.
+                    break rx.try_recv()?.context(DecoderErrorKind::Vulkan.error())?;
                 }
             }
         };
-        self.device.poll(PollType::Wait {
+        #[cfg(feature = "xr-startup-test")]
+        let submitted = Instant::now();
+        #[cfg(feature = "xr-startup-test")]
+        unsafe {
+            xr_thumbnail_trace(1, queued.elapsed().as_micros() as u64)
+        };
+        if let Err(e) = self.device.poll(PollType::Wait {
             submission_index: Some(index),
-            timeout: None,
-        })?;
+            timeout: Some(Duration::from_secs(2)),
+        }) {
+            RETIRING.store(true, Ordering::Release);
+            unsafe { xr_thumbnail_detach_input(video) };
+            decoder.retiring = true;
+            let retired = lease.take();
+            self.queue.on_submitted_work_done(move || {
+                // This notification may run inside the next XR submit.
+                let _ = thread::Builder::new().spawn(move || drop(retired));
+            });
+            return Err(e).context(DecoderErrorKind::Vulkan.error());
+        }
+        #[cfg(feature = "xr-startup-test")]
+        unsafe {
+            xr_thumbnail_trace(2, submitted.elapsed().as_micros() as u64)
+        };
         // The shared Canvas consumes nonlinear RGB via its unorm view.
         Ok(texture.create_view(&Default::default()))
     }

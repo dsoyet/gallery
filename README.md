@@ -451,7 +451,7 @@ with predicted display time in nanoseconds and both eye matrices. Pass
 `Some(true)` for right-first. The host selects the layout. Forward the terminal
 `Video::state` once, then drop the video before destroying the eye views.
 
-Only Qualcomm MediaCodec decoders are accepted on Quest. The decoder writes
+Quest uses Qualcomm MediaCodec hardware decoders. The decoder writes
 PRIVATE AImageReader images. Synchronous acquisition waits for the producer's
 fence. The Vulkan pipeline samples each imported AHardwareBuffer using its
 reported external format, YCbCr conversion and visible crop. Both eyes render
@@ -473,7 +473,7 @@ with the output position at draw time. It does not measure acoustic latency.
 
 With both `xr` and `thumbnails`, create one `android::thumbnail::Sampler` on
 the session device and queue. Call `sample` from a cancellable worker for the
-cover, then batches of at most three. Retain the returned texture views and
+cover, then batches of at most three per scheduling key. Retain the returned texture views and
 microsecond PTS. The XR thread must pump `submit` even while the Grid is idle.
 Cancel all outstanding work before opening a player. The sampler withdraws
 unsubmitted work or waits for its GPU submission before returning the single
@@ -521,3 +521,17 @@ The owner samples the timeline with media-relative microseconds and the accepted
 ## Look M26.1 · Android decoder rejection
 
 `Video::open`, `StreamOpen::run` and the Android thumbnail sampler return an error that can be inspected with `error.downcast_ref::<gallery::android::DecoderRejected>()` when MediaCodec rejects configuration. The fields give the track width, height and Android status. Other failures keep their original diagnostics. A single rejection can also reflect temporary resource pressure. Check the device's advertised dimensions and profiles before concluding that a stream exceeds its hardware limits.
+
+## Look M26.3 · MediaTek and shared video errors
+
+The shared Android backend accepts the regular `c2.mtk.avc.decoder`, `c2.mtk.hevc.decoder` and `c2.mtk.av1.decoder` components verified on the K80 Ultra. Both thumbnail sampling and playback still use the decoder selected by MIME, the source track dimensions and a PRIVATE ImageReader. No operating rate or vendor parameters are forced.
+
+Use `error.downcast_ref::<gallery::android::DecoderError>()` on thumbnail, open and draw errors. The fields are `kind`, `width`, `height` and `status`. Zero means the native detail was unavailable. `kind.label()` gives a short English description. `Unsupported` covers an explicit unsupported-format report or a component outside the hardware list. `Init` covers other decoder failures, including an unknown configuration error. `Resources` and `Busy` identify resource exhaustion or temporary contention. `Ahb`, `Vulkan` and `Read` distinguish ImageReader or buffer access, GPU import or drawing, and source errors. A failed configuration still exposes `DecoderRejected` in the same error chain.
+
+## Shared scheduling and Quest startup (Look M27 and M27.1)
+
+Use `schedule::plan` and `Priority::order` for bounded page planning. Visible covers lead, followed by current and imminent batches, adjacent covers in scroll order and remaining samples. `pressure` estimates the expanded working set from resident covers. Under pressure retain covers and `Priority::protected` batches. `Failure::retry_delay` allows one delayed retry for transient failures. The host owns file versions, actual cache residency, generation cancellation and display state. The Windows application retains its FFmpeg workers and DX12 renderer.
+
+For Android, `sample_range` can combine two adjacent low-priority batches in one decoder session. `Sampler::with_segment_sync` lets Quest select the preceding sync sample only within the requested time slice. Retain the output PTS. Keep the queue pumping, cancel samplers on a click and use `Video::open_stream` with `with_xr_queue`. Move the opener onto a JVM-attached worker. Use `run_local` for a file or `run` for a random-access source. Both use bounded compressed packet queues. A local file is opened once for both extractors.
+
+A first real sync image can precede exact convergence. The seek worker primes audio for the final PTS. The worker keeps exclusive decoder ownership until the host releases the session. A timed-out submitted thumbnail keeps its decoder, target and image alive until the queue callback. The `xr-startup-test` feature adds phase logs only to diagnostic builds.

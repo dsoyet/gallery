@@ -130,7 +130,12 @@ impl Video {
                 TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
                 TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
                 TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
-                other => anyhow::bail!("Unsupported Android Surface format {other:?}"),
+                other => {
+                    return Err(
+                        anyhow::anyhow!("Unsupported Android Surface format {other:?}")
+                            .context(DecoderErrorKind::Vulkan.error()),
+                    );
+                }
             };
             let before = Instant::now();
             self.drain()?;
@@ -165,7 +170,7 @@ impl Video {
                     .raw_handle();
                 ensure!(
                     xr_surface_target(self.native, target, texture.width(), texture.height()) == 1,
-                    "Cannot bind Vulkan Surface image"
+                    xr_video_error(self.native)
                 );
                 self.surface_view = Some(view);
                 draw.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
@@ -182,7 +187,8 @@ impl Video {
             }
             queue
                 .submit([init.finish(), draw.finish()])
-                .context("Surface submission failed")?;
+                .context("Surface submission failed")
+                .context(DecoderErrorKind::Vulkan.error())?;
             self.submitted = true;
             if self.seek < 0 {
                 unsafe { xr_audio_present(self.audio, self.position.unwrap(), predicted_ns) };

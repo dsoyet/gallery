@@ -69,3 +69,28 @@ On Quest 3 the shared backend drew both eye targets from existing AVC and HEVC v
 The only device used was the 25053RT47C (SM8735, API 35). The system reported two regular hardware HEVC candidates including the low-latency variant. Both advertise Main and Main10 with a maximum width of 7680. Both rejected the 8192×4096 Main 60 fps format in the capability query. The selected c2.qti.hevc.decoder returned -10000 at configuration for both the thumbnail and player. No frame was decoded or imported. Both error paths released their resources and now report dimensions and status to Look.
 
 On existing AVC material, c2.qti.avc.decoder produced 8-bit PRIVATE buffers sampled directly by Vulkan. In the Look integration, 1920×1080p30 and 4096×2048p60 VR180 both started exactly at the displayed second thumbnail sample. A 3840×2160p60 cover also matched playback. The separate continuous-scroll scheduling fix is in Look. No 6K source was indexed in the two test directories and no Main10 source was verified in this sample. No model-specific codec override or software fallback was added. Windows formatting, Clippy and 17 tests passed. The shared ARM64 XR Clippy and Release build passed. No tablet or headset was accessed.
+
+## Look M26.3 · Redmi K80 Ultra · 2026-12-31
+
+On the MT6991 phone (25060RK16C, dali, API 35), Gallery 1407127 discarded the hardware decoder selected by Android. Both thumbnail and player logged `c2.mtk.hevc.decoder hardware=0` on an existing 8192×4096 Main 60 fps file and closed before configuration, with zero output. The Android media service identified the regular MediaTek AVC, HEVC and AV1 decoders as accelerated. Adding these exact names corrected the shared admission check.
+
+The [Look measurements](https://github.com/dsoyet/look/blob/main/evidence/m26-3-mtk.json) separate MediaCodecList queries, delivery to an independent Surface backed by SurfaceTexture, and the Look test APK. The regular HEVC decoder reported widths up to 8192 and accepted 8192×4096 at 60 fps in its size/rate query. All four original HEVC tracks delivered a frame on the named decoder's Surface, including the 3840×2160 Level 6.2 track for which `isFormatSupported` returned false. The SPS for both 8192-wide tracks signalled Main tier Level 6.1 and 8/10-bit samples respectively. The tracks supplied no operating rate or vendor parameters.
+
+| HEVC source | PRIVATE format / Vulkan external | Full visible crop | YCbCr conversion | Dropped frames, controls / second start |
+| --- | --- | --- | --- | --- |
+| Main 3840×2160p30 | 0x7f000010 / 238 | 3840×2160 | BT.2020 limited | 3 / 0 |
+| Main 4096×2048p60 VR180 | 0x7f000010 / 238 | 4096×2048 | BT.709 limited | 9 / 0 |
+| Main 8192×4096p60 VR180 | 0x7f000010 / 238 | 8192×4096 | BT.709 limited | 10 / 0 |
+| Main10 8192×4096p60 VR180 | 0x7f000030 / 265 | 8192×4096 | BT.709 limited | 11 / 0 |
+
+Both 8192-wide buffers were opaque. Vulkan reported 51,118,080 and 76,283,904 allocation bytes respectively. The reported stride was zero and no public format established output precision. The importer used synchronous acquisition, FOREIGN ownership transfers, direct YCbCr sampling and the existing queue completion wait. No video pixel readback, software decode or intermediate image copy was added.
+
+All four HEVC sources and 1080p30 AVC and AV1 played. The initial cover and the next animated sample started at the displayed PTS on all 12 attempts. Each first session kept the paused PTS through resume, completed a seek and returned to Grid. VR180 used the left eye and received a drag while paused. Both 8192-wide samples logged one real subtitle layout inside the corresponding SRT interval. AV1 logged two. The other short samples had no observed layouts. Draw counts measure command recording, and the drop counts include controls and seeks. No sustained frame-rate, physical display or subjective quality claim. No 6K or 7680-wide sources were present in the two directories.
+
+On CS64, `task check:xr` passed ARM64 Release and Clippy. To repeat the measurements in Look, run `task build:android` and `task test:k80-media`. The latter uses the XR physical-device lock and removes its temporary probe and test package. The production package and vendor configuration were untouched by this test.
+
+## Look M27 and M27.1 · Quest 3 and shared scheduling
+
+The instrumented Look test used existing Movies files, the physical Quest lock and Operator. In matching navigation sequences, planning to 15 ready tiles fell from 15,179.688 to 2,945.035 ms. Thumbnail decoder contention P95 fell from 2,534.225 to 4.186 ms. Post-submit GPU wait P95 was 0.642 and 0.580 ms. The single-window baseline peaked at 43,110,400 bytes, below its old limit. No pressure evictions were observed. The new sequence opened more thumbnail decoders (71 versus 58) and inserted more samples (92 versus 59) in less time. These counts do not establish that the old cache size caused the delay.
+
+All ten 4K and ten 8K playback attempts in the candidate reached the clicked PTS. Controller hit to the first submitted real stereo video P95 was under 0.64 s and 0.47 s respectively. Decoded previews, exact convergence, audio clock progress and cancellation are reported separately in [Look acceptance](https://github.com/dsoyet/look/blob/main/ACCEPTANCE.md). The measurements use runtime submission and do not measure display scanout. No GPU fault was injected. Windows Release, format, Clippy, 18 tests and the Android ARM64 shared backend checks passed on CS64.

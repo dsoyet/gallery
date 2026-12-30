@@ -13,18 +13,39 @@
 #include <vulkan/vulkan.h>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "GalleryXR", __VA_ARGS__)
-#define CHECK(call)                  \
-    do {                             \
-        VkResult r = (call);         \
-        if (r != VK_SUCCESS) {       \
-            LOG("%s: %d", #call, r); \
-            goto fail;               \
-        }                            \
+#if XR_STARTUP_TEST
+#define STARTUP(stage) LOG("M27 %s" stage, v->thumbnail ? "thumb " : "")
+void xr_thumbnail_trace(unsigned stage, uint64_t value) {
+    LOG("M27 thumb %s=%llu", stage == 0 ? "lock_us" : stage == 1 ? "submit_us" : "gpu_us",
+        (unsigned long long)value);
+}
+#else
+#define STARTUP(stage) ((void)0)
+#endif
+// Mirrors DecoderError and DecoderErrorKind in android.rs. Keep unknown
+// codec failures distinct from explicit unsupported-format reports.
+enum { DEC_INIT, DEC_UNSUPPORTED, DEC_RESOURCES, DEC_BUSY, DEC_AHB, DEC_VULKAN, DEC_READ };
+typedef struct {
+    int32_t kind, width, height, status;
+    bool configure;
+} DecoderError;
+
+#define CHECK(call)                                                            \
+    do {                                                                       \
+        VkResult r = (call);                                                   \
+        if (r != VK_SUCCESS) {                                                 \
+            v->render_error.kind = (r == VK_ERROR_OUT_OF_HOST_MEMORY ||        \
+                                    r == VK_ERROR_OUT_OF_DEVICE_MEMORY)        \
+                                       ? DEC_RESOURCES : DEC_VULKAN;           \
+            v->render_error.status = r;                                        \
+            LOG("%s: %d", #call, r);                                           \
+            goto fail;                                                         \
+        }                                                                      \
     } while (0)
 #define REQUIRE(cond)                      \
     do {                                   \
         if (!(cond)) {                     \
-            LOG("Unsupported: %s", #cond); \
+            LOG("Failed check: %s", #cond); \
             goto fail;                     \
         }                                  \
     } while (0)
@@ -73,9 +94,9 @@ typedef struct {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    bool started, stop, scrubbing;
+    bool started, stop, scrubbing, preview;
     Audio *audio;
-    int64_t target;
+    int64_t target, deadline_ns;
     unsigned generation, produced;
     Picture ready;
     bool done, failed;
@@ -107,6 +128,9 @@ typedef struct {
     AImage *current;
     Color latched;
     Seek seek;
+    // The seek worker owns decoder errors until it publishes failure under
+    // its mutex. Import failures are independent and belong to the renderer.
+    DecoderError render_error, decoder_error;
 
     // These fields belong exclusively to the decoder. During a seek the
     // worker owns them until it hands back the primed A/V timeline.
@@ -117,7 +141,7 @@ typedef struct {
     AImageReader *reader;
     bool thumbnail, trace, started, queued, eos, waiting, drained, paused, format_changed;
     ssize_t output;
-    int64_t waiting_pts, output_pts, seek_floor;
+    int64_t waiting_pts, output_pts, seek_floor, segment;
     unsigned frames, decoded, dropped, preroll;
     int64_t seek_ns, key_ns;
     // Only XR touches the imported image, presentation state and diagnostics.
@@ -125,6 +149,22 @@ typedef struct {
     bool first, report;
     Params params;
 } Video;
+
+DecoderError xr_video_error(Video *v) {
+    return v->render_error.kind ? v->render_error : v->decoder_error;
+}
+
+static void media_error(DecoderError *error, int status) {
+    error->status = status;
+    if (status == AMEDIACODEC_ERROR_INSUFFICIENT_RESOURCE || status == AMEDIACODEC_ERROR_RECLAIMED)
+        error->kind = DEC_RESOURCES;
+    else if (status == AMEDIA_ERROR_WOULD_BLOCK)
+        error->kind = DEC_BUSY;
+    else if (status == AMEDIA_ERROR_UNSUPPORTED && error->kind == DEC_INIT)
+        error->kind = DEC_UNSUPPORTED;
+    else if (status == AMEDIA_ERROR_IO || status == AMEDIA_ERROR_MALFORMED)
+        error->kind = DEC_READ;
+}
 
 static void clear_slot(VkDevice d, Slot *slot) {
     vkDestroyImageView(d, slot->view, NULL);
@@ -301,14 +341,16 @@ void xr_video_close(Video *v, Audio *audio) {
     free(v);
 }
 
-#define MEDIA(call)                         \
+#define MEDIA_AT(error, call)               \
     do {                                    \
         media_status_t m = (call);          \
         if (m != AMEDIA_OK) {               \
+            media_error(&(error), m);       \
             LOG("%s failed: %d", #call, m); \
             goto fail;                      \
         }                                   \
     } while (0)
+#define MEDIA(call) MEDIA_AT(v->decoder_error, call)
 
 static int64_t mono_ns(void) {
     struct timespec t;
@@ -354,7 +396,10 @@ static Color color_aspects(Color c, AMediaFormat *format) {
 }
 
 int xr_video_pass(Video *v, VkFormat surface) {
-    if (v->pass) return v->surface == surface;
+    if (v->pass) {
+        if (v->surface != surface) v->render_error.kind = DEC_VULKAN;
+        return v->surface == surface;
+    }
     VkAttachmentDescription color = {.format = surface ? surface : VK_FORMAT_R8G8B8A8_SRGB,
                                      .samples = VK_SAMPLE_COUNT_1_BIT,
                                      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -406,19 +451,17 @@ fail:
     return 0;
 }
 
-typedef struct {
-    int32_t width, height, status;
-} DecoderRejected;
-
 static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
                          int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
-                         DecoderRejected *rejected, bool thumbnail) {
+                         DecoderError *rejected, bool thumbnail) {
+    rejected->kind = DEC_RESOURCES;
     Video *v = calloc(1, sizeof(Video));
     if (!v) return NULL;
     v->device = device;
     v->family = family;
     v->size = (VkExtent2D){w, h};
     v->thumbnail = thumbnail;
+    v->segment = -1;
     v->output = -1;
     if (!thumbnail) {
         LOG("open mono_ns=%lld", (long long)mono_ns());
@@ -426,10 +469,13 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
         if (prop) __system_property_read_callback(prop, trace_flag, &v->trace);
     }
     AMediaFormat *format = NULL;
+    v->decoder_error.kind = DEC_VULKAN;
     if (thumbnail) REQUIRE(xr_video_pass(v, VK_FORMAT_UNDEFINED));
     v->properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
         device, "vkGetAndroidHardwareBufferPropertiesANDROID");
     REQUIRE(v->properties);
+    v->decoder_error.kind = DEC_READ;
+    STARTUP("extractor");
     REQUIRE(input_open(&v->input, fd, bytes, source));
     const char *mime = NULL;
     for (size_t i = 0; i < AMediaExtractor_getTrackCount(v->input.extractor); i++) {
@@ -448,6 +494,7 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     int width, height;
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) && width > 0);
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height) && height > 0);
+    v->render_error = v->decoder_error = (DecoderError){DEC_INIT, width, height};
     int32_t sar_width, sar_height;
     v->pixel_aspect = 1.f;
     if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_SAR_WIDTH, &sar_width) && sar_width > 0 &&
@@ -472,37 +519,49 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     if (!AMediaFormat_getFloat(format, AMEDIAFORMAT_KEY_FRAME_RATE, &fps) &&
         AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, &rate))
         fps = rate;
+    STARTUP("create");
     v->codec = AMediaCodec_createDecoderByType(mime);
     REQUIRE(v->codec);
     char *name = NULL;
     MEDIA(AMediaCodec_getName(v->codec, &name));
-    // Qualcomm on Quest/phone, XRING on tablet. Never admit generic
-    // Android software components on a missing hardware profile.
+    // Keep MIME selection. Admit only the regular MediaTek video components
+    // verified as accelerated, never a software fallback or a vendor wildcard.
     bool hardware = (!strncmp(name, "c2.qti.", 7) || !strncmp(name, "OMX.qcom.", 9) ||
+                     !strcmp(name, "c2.mtk.avc.decoder") || !strcmp(name, "c2.mtk.hevc.decoder") ||
+                     !strcmp(name, "c2.mtk.av1.decoder") ||
                      !strcmp(name, "c2.xring.avc.decoder") || !strcmp(name, "c2.xring.hevc.decoder") ||
                      !strcmp(name, "c2.xring.av1.decoder")) && !strstr(name, ".sw.");
     LOG("%sMediaCodec=%s hardware=%d %s %dx%d duration_us=%lld profile=%d level=%d fps=%.3f",
         thumbnail ? "thumb " : "", name, hardware, mime, width, height, (long long)*duration,
         profile, level, fps);
     AMediaCodec_releaseName(v->codec, name);
+    v->decoder_error.kind = DEC_UNSUPPORTED;
     REQUIRE(hardware);
     // Let the hardware surface negotiate its native 8/10-bit storage. Forcing
     // a byte-buffer color format can trigger a conversion in the decoder.
+    v->decoder_error.kind = DEC_AHB;
     MEDIA(AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_PRIVATE,
                                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 3, &v->reader));
     ANativeWindow *window = NULL;
     MEDIA(AImageReader_getWindow(v->reader, &window));
+    v->decoder_error.kind = DEC_INIT;
+    STARTUP("configure");
     media_status_t status = AMediaCodec_configure(v->codec, format, window, NULL, 0);
     if (status != AMEDIA_OK) {
-        *rejected = (DecoderRejected){width, height, status};
+        v->decoder_error.configure = true;
+        media_error(&v->decoder_error, status);
         LOG("AMediaCodec_configure failed: %d", status);
         goto fail;
     }
+    STARTUP("start");
     MEDIA(AMediaCodec_start(v->codec));
+    STARTUP("started");
     v->started = true;
+    *rejected = v->decoder_error;
     AMediaFormat_delete(format);
     return v;
 fail:
+    *rejected = xr_video_error(v);
     if (format) AMediaFormat_delete(format);
     xr_video_close(v, NULL);
     return NULL;
@@ -512,7 +571,7 @@ static void *seek_worker(void *arg);
 
 Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
                      int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
-                     DecoderRejected *rejected) {
+                     DecoderError *rejected) {
     Video *v = video_open(device, family, w, h, fd, bytes, source, duration, rejected, false);
     if (!v) return NULL;
     Seek *s = &v->seek;
@@ -526,14 +585,26 @@ cond:
 mutex:
     pthread_mutex_destroy(&s->lock);
 fail:
+    rejected->kind = DEC_RESOURCES;
     xr_video_close(v, NULL);
     return NULL;
 }
 
 Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
                          int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
-                         DecoderRejected *rejected) {
+                         DecoderError *rejected) {
     return video_open(device, family, w, h, fd, bytes, source, duration, rejected, true);
+}
+
+void xr_thumbnail_segment(Video *v, int64_t lower_us) {
+    v->segment = lower_us;
+}
+
+// Thumbnail extraction is synchronous. Detach the borrowed data source on
+// its worker before retiring a still-in-flight image to another thread.
+void xr_thumbnail_detach_input(Video *v) {
+    input_close(&v->input);
+    v->input = (Input){0};
 }
 
 // Synchronous AImage acquisition waits on the producer fence. The previously
@@ -542,13 +613,19 @@ static int acquire(Video *v, Picture *picture, bool discard) {
     AImage *image = NULL;
     media_status_t status = AImageReader_acquireNextImage(v->reader, &image);
     if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return 0;
-    MEDIA(status);
+    if (status != AMEDIA_OK) {
+        v->decoder_error.kind = DEC_AHB;
+        MEDIA(status);
+    }
     v->waiting = false;
     if (discard) {
         AImage_delete(image);
         return 1;
     }
     *picture = (Picture){image, v->waiting_pts, v->color};
+#if XR_STARTUP_TEST
+    if (v->decoded == 1 || v->seek_ns) STARTUP("acquired");
+#endif
     return 1;
 fail:
     return -1;
@@ -557,18 +634,24 @@ fail:
 // XR thread only, after the previous queue submission fence. Picture owns
 // an acquired ImageReader image, never a detached AHardwareBuffer.
 static int import(Video *v, Picture picture, int64_t *pts) {
+#if XR_STARTUP_TEST
+    if (!v->next || v->thumbnail) STARTUP("import");
+#endif
     release_image(v);
     v->latched = picture.color;
     AImage *image = v->current = picture.image;
     AHardwareBuffer *buffer;
-    MEDIA(AImage_getHardwareBuffer(image, &buffer));
+    v->render_error.kind = DEC_AHB;
+    MEDIA_AT(v->render_error, AImage_getHardwareBuffer(image, &buffer));
     // One active import at a time. Never retain the buffer beyond its AImage.
+    v->render_error.kind = DEC_VULKAN;
     Slot *slot = lookup(v, buffer, v->next + 1);
     REQUIRE(slot);
     AHardwareBuffer_Desc desc;
     AHardwareBuffer_describe(buffer, &desc);
     AImageCropRect rect;
-    MEDIA(AImage_getCropRect(image, &rect));
+    v->render_error.kind = DEC_AHB;
+    MEDIA_AT(v->render_error, AImage_getCropRect(image, &rect));
     float width = rect.right - rect.left, height = rect.bottom - rect.top;
     REQUIRE(width > 0 && height > 0 && rect.left >= 0 && rect.top >= 0 &&
             (unsigned)rect.right <= desc.width && (unsigned)rect.bottom <= desc.height);
@@ -589,6 +672,7 @@ static int import(Video *v, Picture picture, int64_t *pts) {
                                   .pImageInfo = &view};
     vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
     *pts = v->pts = picture.pts;
+    v->render_error.kind = DEC_INIT;
     if (!v->thumbnail && (v->next == 1 || v->next % 30 == 0))
         LOG("AImage=%u pts_us=%lld fence=acquireNextImage crop=%d,%d %.0fx%.0f", v->next,
             (long long)v->pts, rect.left, rect.top, width, height);
@@ -614,9 +698,14 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
     }
     if (seek >= 0) {
         int64_t start = mono_ns();
+        if (v->queued) STARTUP("flush");
         if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
         int64_t flush = mono_ns();
-        REQUIRE(input_seek(&v->input, seek));
+        STARTUP("seek");
+        if (!input_seek(&v->input, seek)) {
+            v->decoder_error.kind = DEC_READ;
+            goto fail;
+        }
         if (!v->thumbnail) {
             int64_t sync = v->input.packets ? -1 : AMediaExtractor_getSampleTime(v->input.extractor);
             v->seek_ns = mono_ns();
@@ -629,13 +718,25 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
         }
         *pending_seek = -1;
         v->seek_floor = preview ? 0 : seek;
+        if (v->thumbnail && v->segment >= 0) {
+            // A short clip can span multiple slices within one GOP. Never
+            // reuse an earlier slice's sync frame in that case.
+            int64_t sync = AMediaExtractor_getSampleTime(v->input.extractor);
+            if (sync >= v->segment && sync <= seek &&
+                (AMediaExtractor_getSampleFlags(v->input.extractor) & AMEDIAEXTRACTOR_SAMPLE_FLAG_SYNC))
+                v->seek_floor = sync;
+        }
         v->output = -1;
         v->queued = v->eos = v->drained = v->format_changed = false;
     }
     if (paused) return 0;
     if (v->drained && v->output < 0) return fresh ? 1 : 2;
     // Bounded non-blocking input for reference frames and codec startup.
-    REQUIRE(input_feed(&v->input, v->codec, 4, &v->eos, &v->queued));
+    if (!input_feed(&v->input, v->codec, 4, &v->eos, &v->queued)) {
+        if (v->input.codec_error) media_error(&v->decoder_error, v->input.codec_error);
+        else v->decoder_error.kind = DEC_READ;
+        goto fail;
+    }
     // Keep the latest due frame and at most one future output. Drop an
     // overdue frame only when a newer eligible frame actually exists.
     ssize_t chosen = -1;
@@ -667,7 +768,10 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
                 continue;
             }
             if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
-            REQUIRE(index >= 0);
+            if (index < 0) {
+                media_error(&v->decoder_error, (int)index);
+                goto fail;
+            }
             v->drained = info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
             if (info.size <= 0 || (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) {
                 MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, index, false));
@@ -675,6 +779,9 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
             }
             if (v->seek_ns && !v->key_ns) v->key_ns = mono_ns();
             v->decoded++;
+#if XR_STARTUP_TEST
+            if (v->decoded == 1) STARTUP("decoded");
+#endif
             if (v->trace)
                 LOG("decode pts_us=%lld mono_ns=%lld", (long long)info.presentationTimeUs,
                     (long long)mono_ns());
@@ -741,7 +848,7 @@ static void *seek_worker(void *arg) {
         // image is a separate lease retained on the XR thread.
         Picture stale = s->ready;
         s->ready = (Picture){0};
-        bool preview = s->scrubbing;
+        bool preview = s->preview || s->scrubbing;
         pthread_mutex_unlock(&s->lock);
         if (stale.image) AImage_delete(stale.image);
         xr_audio_hold(audio);
@@ -812,21 +919,30 @@ static void *seek_worker(void *arg) {
 
 // 0 waiting, 1 imported image, 2 settled (last imported PTS is the
 // audio anchor). An obsolete completion cannot be observed after request.
-int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing,
+int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing, bool preview,
                  int64_t input_us, int64_t *pts) {
     Seek *s = &v->seek;
     pthread_mutex_lock(&s->lock);
     if (request >= 0) {
         s->generation++;
         s->target = request;
+        s->preview = preview;
         s->audio = audio;
         s->done = s->failed = false;
     }
     if (request >= 0 || s->scrubbing != scrubbing) {
         s->scrubbing = scrubbing;
+        // A held stick may suspend refinement. Give the final generation
+        // its own deadline on release, even after displaying a sync frame.
+        s->deadline_ns = mono_ns() + 12000000000LL;
         pthread_cond_signal(&s->changed);
     }
     bool done = s->done, failed = s->failed;
+    if (!done && !scrubbing && mono_ns() > s->deadline_ns) {
+        LOG("Seek convergence timeout gen=%u", s->generation);
+        pthread_mutex_unlock(&s->lock);
+        return -2;
+    }
     Picture picture = {0};
     if (s->generation == s->produced) {
         picture = s->ready;
@@ -845,6 +961,9 @@ int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing,
         v->report = v->first;
         v->first = false;
     }
+#if XR_STARTUP_TEST
+    if (done) LOG("M27 settled pts_us=%lld", (long long)*pts);
+#endif
     if (done && v->input_ns)
         LOG("M21 settle gen=%u input_us=%lld pts_us=%lld", s->generation,
             (long long)(mono_ns() - v->input_ns) / 1000, (long long)*pts);
@@ -854,6 +973,10 @@ int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing,
 
 bool xr_video_starved(Video *v) {
     return !v->waiting && v->output < 0 && !v->eos && input_empty(&v->input);
+}
+
+bool xr_video_buffer(Video *v) {
+    return input_buffer(&v->input, false);
 }
 
 int xr_video_targets(Video *v, const VkImageView *targets) {
@@ -930,6 +1053,10 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
     v->frames++;
     if (v->thumbnail) return;
+#if XR_STARTUP_TEST
+    if (v->frames == 1 || v->frames == 2)
+        LOG("M27 draw frame=%u gpu_wait_us=%lld", v->frames, (long long)gpu_us);
+#endif
     int64_t now = mono_ns();
     if (v->input_ns && now - v->input_ns < 1000000000 && v->last_draw)
         LOG("M21 xr gen=%u interval_us=%lld gpu_us=%lld wall_us=%lld", v->seek.generation,

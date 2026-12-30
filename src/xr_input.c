@@ -164,6 +164,7 @@ bool input_empty(Input *input) {
 bool input_feed(Input *input, AMediaCodec *codec, int limit, bool *eos, bool *queued) {
     AMediaExtractor *ex = input->extractor;
     Packets *p = input->packets;
+    input->codec_error = AMEDIA_OK;
     for (int n = 0; n < limit && !*eos; n++) {
         // The producer only appends. Only this consumer may seek, invalidate
         // the queue or pop an item. No I/O or decoder calls under the lock.
@@ -179,10 +180,16 @@ bool input_feed(Input *input, AMediaCodec *codec, int limit, bool *eos, bool *qu
         }
         ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 0);
         if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) break;
-        if (index < 0) return false;
+        if (index < 0) {
+            input->codec_error = (int32_t)index;
+            return false;
+        }
         size_t capacity;
         uint8_t *data = AMediaCodec_getInputBuffer(codec, index, &capacity);
-        if (!data) return false;
+        if (!data) {
+            input->codec_error = AMEDIA_ERROR_UNKNOWN;
+            return false;
+        }
         int64_t pts;
         ssize_t size;
         if (p) {
@@ -203,8 +210,9 @@ bool input_feed(Input *input, AMediaCodec *codec, int limit, bool *eos, bool *qu
         }
         if (size < 0 || (size_t)size > capacity) return false;
         *eos = pts < 0;
-        if (AMediaCodec_queueInputBuffer(codec, index, 0, size, *eos ? 0 : pts,
-                                         *eos ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0) != AMEDIA_OK)
+        input->codec_error = AMediaCodec_queueInputBuffer(codec, index, 0, size, *eos ? 0 : pts,
+                                                         *eos ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
+        if (input->codec_error != AMEDIA_OK)
             return false;
         if (queued) *queued = true;
         if (!p && !*eos) AMediaExtractor_advance(ex);

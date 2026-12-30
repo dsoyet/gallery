@@ -97,6 +97,10 @@ fail:
     return NULL;
 }
 
+bool xr_audio_buffer(Audio *a) {
+    return !a || input_buffer(&a->input, true);
+}
+
 static bool begin(Audio *a, int64_t origin) {
     const char *mime;
     REQUIRE(AMediaFormat_getString(a->track, AMEDIAFORMAT_KEY_MIME, &mime));

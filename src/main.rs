@@ -21,7 +21,7 @@ use winit::{
 };
 
 use gallery::schedule;
-use schedule::{BATCH, PREVIEWS, plan};
+use schedule::{BATCH, PREVIEWS, Priority, plan};
 const WORKERS: usize = 8;
 fn parse_interval(arg: Option<&str>) -> Result<Duration, &'static str> {
     arg.and_then(|v| v.parse().ok())
@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu: None,
         count: 0,
         position: 0.,
+        backward: false,
         mouse: None,
         preview: None,
         drag: None,
@@ -109,6 +110,7 @@ struct App {
     gpu: Option<Gpu>,
     count: usize,
     position: f32,
+    backward: bool,
     mouse: Option<PhysicalPosition<f64>>,
     drag: Option<Press>,
     preview: Option<usize>,
@@ -222,40 +224,22 @@ impl App {
         let n = if self.preview.is_some() { 1 } else { self.n };
         // Bound the dynamic working set on large displays. Keep first frames
         // and the current and next batches, so eviction cannot starve rotation.
-        let batch = |slot: usize| {
-            if slot == 0 {
-                0
-            } else {
-                1 + (slot - 1) / BATCH * BATCH
-            }
-        };
-        let current = batch(self.tick);
-        let next = batch((self.tick + 1) % self.frames);
-        let pressure = self
+        let priority = Priority::new(self.tick, self.frames, self.backward);
+        let covers = self
             .cache
             .iter()
             .filter(|((_, slot), _)| *slot == 0)
-            .map(|((i, _), t)| {
-                t.bytes
-                    * if i / size == self.preview_page {
-                        self.frames as u64
-                    } else {
-                        1
-                    }
-            })
-            .sum::<u64>()
-            > 512 << 20;
+            .map(|((i, _), t)| (t.bytes, i / size == self.preview_page));
+        let pressure = schedule::pressure(covers, self.frames, 512 << 20);
         if pressure {
-            self.cache
-                .retain(|&(_, slot), _| slot == 0 || [current, next].contains(&batch(slot)));
+            self.cache.retain(|&(_, slot), _| priority.protected(slot));
         }
         let mut jobs = plan(self.position, size, self.count, self.frames);
-        if pressure || self.preview.is_some() {
-            jobs.retain(|&(_, slot)| slot == 0 || [current, next].contains(&slot));
-        }
-        if self.preview.is_some() && self.tick > 0 {
-            jobs.sort_by_key(|k| k.1 != current);
-        }
+        priority.order(
+            &mut jobs,
+            page * size..(page + 1) * size,
+            pressure || self.preview.is_some(),
+        );
         for k in jobs {
             if self.busy.len() >= WORKERS {
                 break;
@@ -283,6 +267,7 @@ impl App {
         let max = self.count.saturating_sub(1) / (self.n * self.n);
         let pos = pos.clamp(0., max as f32);
         if self.position != pos {
+            self.backward = pos < self.position;
             self.position = pos;
             if pos.fract() == 0. && self.preview_page != pos as usize {
                 self.preview_page = pos as usize;
@@ -331,7 +316,7 @@ impl App {
             if k.1 == 0 {
                 self.busy.remove(&k);
             } else if k.1.is_multiple_of(BATCH) || k.1 + 1 == self.frames {
-                self.busy.remove(&(k.0, k.1 - (k.1 - 1) % BATCH));
+                self.busy.remove(&(k.0, schedule::batch_start(k.1)));
             }
             if !keep(k, size, page, self.preview_page) {
                 continue;

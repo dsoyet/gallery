@@ -99,11 +99,7 @@ pub fn sample(
     {
         return vec![];
     }
-    let count = if start == 0 {
-        1
-    } else {
-        crate::schedule::BATCH.min(frames - start)
-    };
+    let count = crate::schedule::batch_len(start, frames);
     let mut pics: [Picture; crate::schedule::BATCH] = Default::default();
     let Ok(name) = CString::new(format!("file:{}", path.display())) else {
         return vec![];

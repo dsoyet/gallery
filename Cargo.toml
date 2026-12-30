@@ -32,6 +32,7 @@ required-features = ["app"]
 [features]
 default = ["app"]
 xr = ["android"]
+xr-startup-test = ["xr"]
 android = ["dep:anyhow", "dep:ash"]
 thumbnails = ["dep:bytemuck", "wgpu/wgsl"]
 app = [
