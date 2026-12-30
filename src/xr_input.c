@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "GalleryXR", __VA_ARGS__)
 #define DEPTH 32
@@ -46,10 +47,17 @@ static void *extract(void *arg) {
         p->seek = -1;
         unsigned generation = p->generation;
         pthread_mutex_unlock(&p->mutex);
+        struct timespec start;
+        if (seek >= 0 && !p->audio) clock_gettime(CLOCK_MONOTONIC, &start);
         bool ok = seek < 0 || AMediaExtractor_seekTo(ex, seek, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC) == AMEDIA_OK;
         Packet packet = {.pts = ok ? AMediaExtractor_getSampleTime(ex) : -1};
-        if (seek >= 0 && !p->audio)
-            LOG("seek request_us=%" PRId64 " sync_us=%" PRId64, seek, packet.pts);
+        if (seek >= 0 && !p->audio) {
+            struct timespec end;
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            int64_t us = (end.tv_sec - start.tv_sec) * 1000000 + (end.tv_nsec - start.tv_nsec) / 1000;
+            LOG("seek request_us=%" PRId64 " sync_us=%" PRId64 " extractor_us=%" PRId64,
+                seek, packet.pts, us);
+        }
         if (packet.pts >= 0) {
             ssize_t size = AMediaExtractor_getSampleSize(ex);
             ok = size > 0 && (size_t)size <= p->limit;

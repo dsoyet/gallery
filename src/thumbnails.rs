@@ -126,6 +126,9 @@ pub fn sample(
         .collect()
 }
 pub struct Tile {
+    /// Share the existing thumbnail allocation with the native XR grid.
+    #[cfg(target_os = "android")]
+    pub view: TextureView,
     pub pts: i64,
     pub eye: i32,
     pub audio_origin: i64,
@@ -239,6 +242,8 @@ impl Renderer {
             ],
         });
         Tile {
+            #[cfg(target_os = "android")]
+            view: view.clone(),
             group,
             viewport,
             pts: 0,

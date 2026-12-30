@@ -124,3 +124,8 @@ Android 保留本地文件快速路径，增加只读随机媒体输入（长度
 在 b3c1626 上沿用 wgpu 31.0.1、单 Vulkan 设备、MediaCodec → AHardwareBuffer 直接采样、AAudio 和本地/SMB 压缩输入，保持 Windows DX12、D3D12VA、WinMM 与 Surface 交接。M15 补充轨道/容器、解码输出与实际外部图像的色彩来源与优先级。区分 BT.601、709、2020 矩阵和原色、全/限幅、8/10 位、SDR、PQ、HLG 和 HDR10 静态元数据。采样器和 GPU 着色器只校正一次，保留 SDR 及高精度处理，按 XR 明确协商的目标输出，无原生 HDR 传递契约时做 GPU HDR 到 SDR 映射。不含 Dolby Vision、HDR10+、复杂校准。禁止视频 CPU 回读上传、提前八位量化和多余 GPU 复制。
 M16 输入留给应用。M17 保留 Video::draw，增加 draw_curved 接收相同眼矩阵、时间、立体参数及末尾水平弧度，零为平面，普通视频按窗口弧度绘制，VR180 忽略曲率，复用色彩逻辑。M18 各窗口共享缩略图采样与单视频解码限制，正式播放抢占采样，保留一份音频焦点，取消时释放媒体资源。
 通过 CS64 Release、单测和 Clippy，使用 Look 串行在 Quest 3 验证有标记的 SDR/HDR10/HLG 和全/限幅、灰阶、色条、高光、普通/曲面及 VR180、实际硬解和采样、关窗与播放互斥。记录运行时能力，区分映射与原生 HDR。沿用本地及 SMB 8K60 Main10 和 Windows 短回归边界。
+
+## Look M21 · Android 异步定位
+保持 Video 控制与双眼绘制接口、wgpu 31.0.1、MediaCodec → AHardwareBuffer → Vulkan 直接采样、HDR 和 AAudio。保持本地与 SMB 8K60 Main10 VR180、Windows 全部行为及性能。定位移至工作线程，累计并限界 ±60 秒目标，合并请求，按 generation 丢弃过期音视频，减少 Flush/音频重置。连续跳转优先附近同步帧，操作结束按需收敛，正确恢复同步。等待时保留有效画面持续双眼提交，严格管理 Fence 及外部缓冲生命周期，不回读上传或增加中间复制、全片扫描缓存。
+通过 Look 以真实普通片、VR180、高分辨率、长短 GOP 验证连续双向、交替、首尾、暂停及恢复。对比输入至请求、Extractor、Flush、同步帧及参考解码、GPU 等待、音频重置及恢复、首张新帧、XR 间隔和停顿、请求与执行数。今后 Quest 媒体、缩略图及交互仅在 XR 公共锁内只读使用头显已有真实媒体和实际共享，禁止生成、复制、改动媒体或扫描无关目录。缺项如实记录，只提交脱敏统计，必要截图仅本地。Windows Release、单测、Clippy 和必要短回归。M13 延期。
+M22 仅为 Android 提供缓存 Tile 的现有纹理视图供 Look 球面合批采样，复用同一 GPU 资源，禁止额外复制或改变 Windows 路径。

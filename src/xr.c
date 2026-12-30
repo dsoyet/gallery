@@ -2,6 +2,7 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <math.h>
+#include <pthread.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include "xr_input.h"
@@ -55,6 +56,30 @@ typedef struct {
 } Color;
 
 typedef struct {
+    AImage *image;
+    int64_t pts;
+    Color color;
+} Picture;
+
+typedef struct Audio Audio;
+void xr_audio_close(Audio *);
+void xr_audio_hold(Audio *);
+void xr_audio_reset(Audio *);
+bool xr_audio_prime(Audio *, int64_t);
+
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    bool started, stop, scrubbing;
+    Audio *audio;
+    int64_t target;
+    unsigned generation, produced;
+    Picture ready;
+    bool done, failed;
+} Seek;
+
+typedef struct {
     VkDevice device;
     uint32_t family;
     VkExtent2D size;
@@ -75,16 +100,25 @@ typedef struct {
     VkSamplerYcbcrModelConversion model;
     VkSamplerYcbcrRange range;
     VkChromaLocation chroma_x, chroma_y;
+    AImage *current;
+    Color latched;
+    Seek seek;
+
+    // These fields belong exclusively to the decoder. During a seek the
+    // worker owns them until it hands back the primed A/V timeline.
     Color track, color;
 
     Input input;
     AMediaCodec *codec;
     AImageReader *reader;
-    AImage *current;
     bool thumbnail, trace, started, queued, eos, waiting, drained, paused, format_changed;
     ssize_t output;
-    int64_t pts, waiting_pts, output_pts, seek_floor, clock;
+    int64_t waiting_pts, output_pts, seek_floor;
     unsigned frames, decoded, dropped, preroll;
+    int64_t seek_ns, key_ns;
+    // Only XR touches the imported image, presentation state and diagnostics.
+    int64_t pts, clock, input_ns, last_draw, last_predicted;
+    bool first, report;
     Params params;
 } Video;
 
@@ -181,7 +215,7 @@ static int32_t color_primaries(int32_t standard) {
 
 static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesANDROID *fmt,
                              const AHardwareBuffer_Desc *desc, VkDeviceSize bytes) {
-    const Color *c = &v->color;
+    const Color *c = &v->latched;
     // MediaFormat color aspects describe the decoded pixels. Vulkan suggestions
     // supply defaults for omitted fields and the driver's actual chroma siting.
     if (buffer_bits(desc->format) ||
@@ -230,7 +264,19 @@ void xr_video_detach(Video *v) {
     release_image(v);
 }
 
-void xr_video_close(Video *v) {
+void xr_video_close(Video *v, Audio *audio) {
+    Seek *s = &v->seek;
+    if (s->started) {
+        pthread_mutex_lock(&s->lock);
+        s->stop = true;
+        pthread_cond_signal(&s->changed);
+        pthread_mutex_unlock(&s->lock);
+        pthread_join(s->thread, NULL);
+        if (s->ready.image) AImage_delete(s->ready.image);
+        pthread_cond_destroy(&s->changed);
+        pthread_mutex_destroy(&s->lock);
+    }
+    xr_audio_close(audio);
     xr_video_detach(v);
     clear_pipeline(v);
     vkDestroyRenderPass(v->device, v->pass, NULL);
@@ -399,13 +445,29 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     return v;
 fail:
     if (format) AMediaFormat_delete(format);
-    xr_video_close(v);
+    xr_video_close(v, NULL);
     return NULL;
 }
 
+static void *seek_worker(void *arg);
+
 Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
                      int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration) {
-    return video_open(device, family, w, h, fd, bytes, source, duration, false);
+    Video *v = video_open(device, family, w, h, fd, bytes, source, duration, false);
+    if (!v) return NULL;
+    Seek *s = &v->seek;
+    if (pthread_mutex_init(&s->lock, NULL)) goto fail;
+    if (pthread_cond_init(&s->changed, NULL)) goto mutex;
+    if (pthread_create(&s->thread, NULL, seek_worker, v)) goto cond;
+    s->started = true;
+    return v;
+cond:
+    pthread_cond_destroy(&s->changed);
+mutex:
+    pthread_mutex_destroy(&s->lock);
+fail:
+    xr_video_close(v, NULL);
+    return NULL;
 }
 
 Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
@@ -415,7 +477,7 @@ Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
 
 // Synchronous AImage acquisition waits on the producer fence. The previously
 // imported image remains valid while waiting, including on a paused seek.
-static int acquire(Video *v, int64_t *pts, bool discard) {
+static int acquire(Video *v, Picture *picture, bool discard) {
     AImage *image = NULL;
     media_status_t status = AImageReader_acquireNextImage(v->reader, &image);
     if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return 0;
@@ -425,8 +487,18 @@ static int acquire(Video *v, int64_t *pts, bool discard) {
         AImage_delete(image);
         return 1;
     }
+    *picture = (Picture){image, v->waiting_pts, v->color};
+    return 1;
+fail:
+    return -1;
+}
+
+// XR thread only, after the previous queue submission fence. Picture owns
+// an acquired ImageReader image, never a detached AHardwareBuffer.
+static int import(Video *v, Picture picture, int64_t *pts) {
     release_image(v);
-    v->current = image;
+    v->latched = picture.color;
+    AImage *image = v->current = picture.image;
     AHardwareBuffer *buffer;
     MEDIA(AImage_getHardwareBuffer(image, &buffer));
     // One active import at a time. Never retain the buffer beyond its AImage.
@@ -453,7 +525,7 @@ static int acquire(Video *v, int64_t *pts, bool discard) {
                                   .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   .pImageInfo = &view};
     vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
-    *pts = v->pts = v->waiting_pts;
+    *pts = v->pts = picture.pts;
     if (!v->thumbnail && (v->next == 1 || v->next % 30 == 0))
         LOG("AImage=%u pts_us=%lld fence=acquireNextImage crop=%d,%d %.0fx%.0f", v->next,
             (long long)v->pts, rect.left, rect.top, width, height);
@@ -464,17 +536,13 @@ fail:
 
 // The XR thread supplies the media clock. Keep at most one outstanding
 // release to the ImageReader so a seek can never consume an old generation.
-int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, int64_t *pts) {
+static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
+                  Picture *picture, bool preview) {
     int64_t seek = *pending_seek;
     int fresh = 0;
-    v->clock = clock;
-    if (v->paused != (bool)paused) {
-        LOG("paused=%d position_us=%lld", paused, (long long)v->pts);
-        v->paused = paused;
-    }
     if (v->waiting) {
         if (seek < 0 && (paused || (clock >= 0 && v->waiting_pts > clock))) return 0;
-        int status = acquire(v, pts, seek >= 0);
+        int status = acquire(v, picture, seek >= 0);
         if (status <= 0) return status;
         if (seek < 0) {
             if (clock < 0 || v->thumbnail) return 1;
@@ -482,13 +550,22 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
         }
     }
     if (seek >= 0) {
+        int64_t start = mono_ns();
         if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
+        int64_t flush = mono_ns();
         REQUIRE(input_seek(&v->input, seek));
-        if (!v->thumbnail && !v->input.packets)
-            LOG("seek request_us=%lld sync_us=%lld", (long long)seek,
-                (long long)AMediaExtractor_getSampleTime(v->input.extractor));
+        if (!v->thumbnail) {
+            int64_t sync = v->input.packets ? -1 : AMediaExtractor_getSampleTime(v->input.extractor);
+            v->seek_ns = mono_ns();
+            v->key_ns = 0;
+            if (!v->input.packets)
+                LOG("seek request_us=%lld sync_us=%lld", (long long)seek, (long long)sync);
+            LOG("M21 execute target_us=%lld flush_us=%lld %s_us=%lld",
+                (long long)seek, (long long)(flush - start) / 1000,
+                v->input.packets ? "enqueue" : "extractor", (long long)(v->seek_ns - flush) / 1000);
+        }
         *pending_seek = -1;
-        v->seek_floor = seek;
+        v->seek_floor = preview ? 0 : seek;
         v->output = -1;
         v->queued = v->eos = v->drained = v->format_changed = false;
     }
@@ -533,6 +610,7 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
                 MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, index, false));
                 continue;
             }
+            if (v->seek_ns && !v->key_ns) v->key_ns = mono_ns();
             v->decoded++;
             if (v->trace)
                 LOG("decode pts_us=%lld mono_ns=%lld", (long long)info.presentationTimeUs,
@@ -562,9 +640,153 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
     MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, chosen, true));
     v->waiting = true;
     if (fresh || (clock >= 0 && v->waiting_pts > clock)) return fresh;
-    return acquire(v, pts, false);
+    return acquire(v, picture, false);
 fail:
     return -1;
+}
+
+int xr_video_step(Video *v, int64_t clock, int64_t *seek, int paused, int64_t *pts) {
+    v->clock = clock;
+    if (v->paused != (bool)paused) {
+        LOG("paused=%d position_us=%lld", paused, (long long)v->pts);
+        v->paused = paused;
+    }
+    Picture picture = {0};
+    int status = decode(v, clock, seek, paused, &picture, false);
+    if (status == 1) return import(v, picture, pts);
+    if (picture.image) AImage_delete(picture.image);
+    return status;
+}
+
+// One coalescing mailbox. No decoder, extractor, fence, AAudio or Vulkan
+// call is made under the mailbox lock. Both normal playback and thumbnails
+// keep their direct path. Seeking transfers decoder ownership to this worker.
+static void *seek_worker(void *arg) {
+    Video *v = arg;
+    Seek *s = &v->seek;
+    unsigned handled = 0;
+    pthread_mutex_lock(&s->lock);
+    while (!s->stop) {
+        if (handled == s->generation) {
+            pthread_cond_wait(&s->changed, &s->lock);
+            continue;
+        }
+        handled = s->generation;
+        Audio *audio = s->audio;
+        int64_t target = s->target, seek = target, origin = -1;
+        // Superseded, acquired but not yet imported. The last displayed
+        // image is a separate lease retained on the XR thread.
+        Picture stale = s->ready;
+        s->ready = (Picture){0};
+        bool preview = s->scrubbing;
+        pthread_mutex_unlock(&s->lock);
+        if (stale.image) AImage_delete(stale.image);
+        xr_audio_hold(audio);
+        pthread_mutex_lock(&s->lock);
+        bool exact = false;
+        int64_t refine_start = 0;
+        while (!s->stop && handled == s->generation) {
+            if (origin >= 0 && s->scrubbing) {
+                pthread_cond_wait(&s->changed, &s->lock);
+                continue;
+            }
+            pthread_mutex_unlock(&s->lock);
+            if (exact) {
+                bool ready = xr_audio_prime(audio, origin);
+                if (!ready) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+                pthread_mutex_lock(&s->lock);
+                if (!ready) continue;
+                if (handled == s->generation) s->done = true;
+                break;
+            }
+            if (origin >= 0 && !refine_start) refine_start = mono_ns();
+            Picture picture = {0};
+            int status = decode(v, -1, &seek, 0, &picture, preview);
+            if (!status) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+            pthread_mutex_lock(&s->lock);
+            if (s->stop || handled != s->generation) {
+                pthread_mutex_unlock(&s->lock);
+                if (picture.image) AImage_delete(picture.image);
+                pthread_mutex_lock(&s->lock);
+                break;
+            }
+            if (!status) continue;
+            if (status < 0 || (status == 2 && origin < 0)) {
+                s->failed = true;
+                break;
+            }
+            bool first = origin < 0;
+            Picture replaced = {0};
+            if (status == 1) {
+                origin = picture.pts;
+                replaced = s->ready;
+                s->ready = picture;
+                s->produced = handled;
+            }
+            // After preview, continue from the same sync point with no
+            // second seek or flush. EOS may be a separate empty output.
+            exact = !preview || origin >= target || v->drained || status == 2;
+            v->seek_floor = target;
+            preview = false;
+            pthread_mutex_unlock(&s->lock);
+            if (replaced.image) AImage_delete(replaced.image);
+            if (first) {
+                LOG("M21 decode key_us=%lld reference_us=%lld gen=%u preview=%d",
+                    (long long)(v->key_ns - v->seek_ns) / 1000,
+                    (long long)(mono_ns() - v->key_ns) / 1000, handled, !exact);
+                v->seek_ns = 0;
+                xr_audio_reset(audio);
+            } else {
+                LOG("M21 refine gen=%u reference_us=%lld", handled,
+                    (long long)(mono_ns() - refine_start) / 1000);
+            }
+            pthread_mutex_lock(&s->lock);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return NULL;
+}
+
+// 0 waiting, 1 imported image, 2 settled (last imported PTS is the
+// audio anchor). An obsolete completion cannot be observed after request.
+int xr_seek_step(Video *v, Audio *audio, int64_t request, bool scrubbing,
+                 int64_t input_us, int64_t *pts) {
+    Seek *s = &v->seek;
+    pthread_mutex_lock(&s->lock);
+    if (request >= 0) {
+        s->generation++;
+        s->target = request;
+        s->audio = audio;
+        s->done = s->failed = false;
+    }
+    if (request >= 0 || s->scrubbing != scrubbing) {
+        s->scrubbing = scrubbing;
+        pthread_cond_signal(&s->changed);
+    }
+    bool done = s->done, failed = s->failed;
+    Picture picture = {0};
+    if (s->generation == s->produced) {
+        picture = s->ready;
+        s->ready = (Picture){0};
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (request >= 0 && input_us >= 0) {
+        v->first = true;
+        v->input_ns = mono_ns() - input_us * 1000;
+        LOG("M21 request gen=%u target_us=%lld input_us=%lld", s->generation,
+            (long long)request, (long long)input_us);
+    }
+    *pts = v->pts;
+    if (picture.image) {
+        if (import(v, picture, pts) < 0) return -1;
+        v->report = v->first;
+        v->first = false;
+    }
+    if (done && v->input_ns)
+        LOG("M21 settle gen=%u input_us=%lld pts_us=%lld", s->generation,
+            (long long)(mono_ns() - v->input_ns) / 1000, (long long)*pts);
+    if (failed) return -1;
+    return done ? 2 : picture.image != NULL;
 }
 
 bool xr_video_starved(Video *v) {
@@ -591,7 +813,7 @@ int xr_thumbnail_target(Video *v, VkImageView target) {
 }
 
 void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int stereo,
-                   int64_t predicted_ns, float radians) {
+                   int64_t predicted_ns, float radians, int64_t gpu_us) {
     v->params.radians = stereo < 0 ? radians : 0.f;
     // Acquire the populated gralloc image in GENERAL. UNDEFINED would
     // permit discarding decoder contents, including on a repeated frame.
@@ -634,6 +856,18 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
     v->frames++;
     if (v->thumbnail) return;
+    int64_t now = mono_ns();
+    if (v->input_ns && now - v->input_ns < 1000000000 && v->last_draw)
+        LOG("M21 xr gen=%u interval_us=%lld gpu_us=%lld wall_us=%lld", v->seek.generation,
+            (long long)(predicted_ns - v->last_predicted) / 1000, (long long)gpu_us,
+            (long long)(now - v->last_draw) / 1000);
+    if (v->report) {
+        LOG("M21 draw gen=%u input_us=%lld pts_us=%lld", v->seek.generation,
+            (long long)(now - v->input_ns) / 1000, (long long)v->pts);
+        v->report = false;
+    }
+    v->last_draw = now;
+    v->last_predicted = predicted_ns;
     if (v->trace)
         LOG("draw pts_us=%lld predicted_ns=%lld mono_ns=%lld eye=%d clock_us=%lld",
             (long long)v->pts, (long long)predicted_ns, (long long)mono_ns(),
@@ -662,6 +896,6 @@ void xr_thumbnail_draw(Video *v, VkCommandBuffer cmd, int eye) {
         matrix[0] = matrix[5] * viewport;
         matrix[10] = -1.f;
     }
-    xr_video_draw(v, cmd, matrix, eye, 0, 0.f);
+    xr_video_draw(v, cmd, matrix, eye, 0, 0.f, 0);
     v->params.aspect = aspect;
 }

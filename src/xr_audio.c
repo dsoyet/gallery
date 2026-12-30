@@ -12,7 +12,7 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "GalleryXR", __VA_ARGS__)
 #define REQUIRE(test) do { if (!(test)) { LOG("Audio failed: %s", #test); return false; } } while (0)
 
-typedef struct {
+typedef struct Audio {
     Input input;
     AMediaFormat *track;
 
@@ -25,6 +25,7 @@ typedef struct {
     int frames;
     int64_t gap, origin, written, played, clock, mono, progress, start;
     const char *source;
+    int64_t reset;
     unsigned draws;
 } Audio;
 
@@ -46,10 +47,18 @@ static void release(Audio *a) {
     *a = (Audio){.input = a->input, .track = a->track, .index = -1};
 }
 
+void xr_audio_hold(Audio *a) {
+    if (!a || !a->running) return;
+    if (AAudioStream_requestPause(a->stream) == AAUDIO_OK) a->running = false;
+    else release(a);
+}
+
 void xr_audio_reset(Audio *a) {
-    if (!a) return;
-    LOG("Audio reset");
+    if (!a || (!a->codec && !a->done)) return;
+    int64_t before = now_ns();
     release(a);
+    a->reset = before;
+    LOG("M21 audio reset_us=%lld", (long long)(now_ns() - before) / 1000);
 }
 
 void xr_audio_close(Audio *a) {
@@ -91,6 +100,7 @@ fail:
 static bool begin(Audio *a, int64_t origin) {
     const char *mime;
     REQUIRE(AMediaFormat_getString(a->track, AMEDIAFORMAT_KEY_MIME, &mime));
+    a->source = "priming";
     a->origin = a->clock = origin;
     a->progress = now_ns();
     // Allow preroll for overlapping codec frames. Trim to the video PTS below.
@@ -233,6 +243,10 @@ static bool update(Audio *a) {
         }
         if (position > a->written) position = a->written;
         if (position > a->played) {
+            if (a->reset) {
+                LOG("M21 audio recovery_us=%lld", (long long)(a->mono - a->reset) / 1000);
+                a->reset = 0;
+            }
             a->progress = a->mono;
             a->played = position;
             a->clock = a->origin + position * 1000000 / a->rate;
@@ -240,6 +254,21 @@ static bool update(Audio *a) {
     }
     if (input_empty(&a->input)) a->progress = a->mono;
     REQUIRE(a->mono - a->progress < 2000000000);
+    return true;
+}
+
+// Prepare the new timeline on the seek worker. Only xr_audio_step on
+// the owner thread may start playback, after validating this generation.
+bool xr_audio_prime(Audio *a, int64_t origin) {
+    if (!a || a->done) return true;
+    if ((a->codec || begin(a, origin)) &&
+        input_feed(&a->input, a->codec, 8, &a->eof, NULL) && play(a)) {
+        if (a->written > 0 || a->eos) return true;
+        if (input_empty(&a->input) || now_ns() - a->progress < 2000000000) return false;
+        LOG("Audio failed: seek priming timeout");
+    }
+    release(a);
+    a->done = true;
     return true;
 }
 
@@ -275,7 +304,7 @@ finish:
 }
 
 void xr_audio_present(Audio *a, int64_t pts, int64_t predicted) {
-    if (!a || !a->codec || a->draws++ % 8) return;
+    if (!a || !a->codec || !a->mono || a->draws++ % 8) return;
     LOG("AV clock_us=%" PRId64 " pts_us=%" PRId64 " paused=%d source=%s played=%" PRId64
         " written=%" PRId64 " xruns=%d predicted_ns=%" PRId64 " mono_ns=%" PRId64,
         a->clock, pts, a->paused, a->source, a->played, a->written,

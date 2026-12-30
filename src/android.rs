@@ -7,7 +7,14 @@ pub use stream::{ReadAt, StreamOpen};
 use crate::{Controls, Player, Start, State, gallery_position};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use std::{ffi::c_void, fs::File, os::fd::AsRawFd, path::Path, ptr::NonNull, time::Duration};
+use std::{
+    ffi::c_void,
+    fs::File,
+    os::fd::AsRawFd,
+    path::Path,
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
 use wgpu::{CommandEncoder, Device, PollType, TextureView, hal::api::Vulkan};
 
 unsafe extern "C" {
@@ -36,15 +43,22 @@ unsafe extern "C" {
         stereo: i32,
         predicted_ns: i64,
         radians: f32,
+        gpu_us: i64,
     );
-    fn xr_video_close(video: *mut c_void);
+    fn xr_video_close(video: *mut c_void, audio: *mut c_void);
     fn xr_video_detach(video: *mut c_void);
     fn xr_video_starved(video: *mut c_void) -> bool;
     fn xr_audio_open(fd: i32, bytes: i64, source: *mut c_void) -> *mut c_void;
-    fn xr_audio_reset(audio: *mut c_void);
+    fn xr_seek_step(
+        video: *mut c_void,
+        audio: *mut c_void,
+        request: i64,
+        scrubbing: bool,
+        input_us: i64,
+        pts: &mut i64,
+    ) -> i32;
     fn xr_audio_step(audio: *mut c_void, paused: i32, clock: &mut i64) -> i32;
     fn xr_audio_present(audio: *mut c_void, pts: i64, predicted_ns: i64);
-    fn xr_audio_close(audio: *mut c_void);
 }
 
 pub struct Video {
@@ -59,6 +73,7 @@ pub struct Video {
     clock: Option<i64>,
     position: Option<i64>,
     seek: i64,
+    scrubbing: bool,
     submitted: bool,
 }
 
@@ -132,6 +147,7 @@ impl Video {
                 } else {
                     at.as_micros().min(i64::MAX as _) as i64
                 },
+                scrubbing: false,
                 submitted: false,
             },
         ))
@@ -166,6 +182,7 @@ impl Video {
                 clock: None,
                 position: None,
                 seek: at.as_micros().min(i64::MAX as _) as i64,
+                scrubbing: false,
                 submitted: false,
             },
             opener,
@@ -182,6 +199,13 @@ impl Video {
         })
     }
 
+    /// Pass the live stick state each XR frame, including neutral or loss
+    /// of tracking. While held, seek commands preview sync frames and audio
+    /// stays muted. Release resumes from the final target. Default is false.
+    pub fn set_scrubbing(&mut self, active: bool) {
+        self.scrubbing = active;
+    }
+
     fn drain(&mut self) -> Result<()> {
         if self.submitted {
             self.device
@@ -193,7 +217,6 @@ impl Video {
     }
 
     fn step(&mut self, time_ns: i64) -> Result<bool> {
-        self.drain()?;
         let mut v = self.controls.0.input.lock().unwrap();
         if v.finished.is_some() {
             return Ok(false);
@@ -214,30 +237,47 @@ impl Video {
                 return Ok(false);
             }
         }
-        let pending = v.pending.take();
-        if let Some(steps) = pending {
-            let end = v
-                .duration
-                .map_or(i64::MAX, |d| (d.as_micros() as i64 - 1).max(0));
-            let base = if self.seek >= 0 {
-                self.seek
-            } else {
-                self.position.unwrap_or(0)
-            };
-            self.seek = base
-                .saturating_add(i64::from(steps) * 60_000_000)
-                .clamp(0, end);
-            self.clock = None;
+        let mut request = self.last_display.is_none() && self.seek >= 0;
+        let mut issued = None;
+        if let Some(steps) = v.pending.take().filter(|&n| n != 0) {
+            let target = crate::quest_seek::target(self.seek, self.position, v.duration, steps);
+            if target != self.seek {
+                self.seek = target;
+                issued = v.issued.take();
+                request = true;
+            }
         }
-        let paused = v.status() == 1 && self.clock.is_some();
+        let paused = v.status() == 1;
         drop(v);
-        if pending.is_some() {
-            unsafe { xr_audio_reset(self.audio) };
+        let last = self.last_display.replace(time_ns).unwrap_or(time_ns);
+        if self.seek >= 0 {
+            // The worker owns both codecs until status 2. The XR thread
+            // touches only the last imported image and the one-slot mailbox.
+            let mut pts = 0;
+            let status = unsafe {
+                xr_seek_step(
+                    self.native,
+                    self.audio,
+                    if request { self.seek } else { -1 },
+                    self.scrubbing,
+                    issued.map_or(-1, |t| t.elapsed().as_micros() as i64),
+                    &mut pts,
+                )
+            };
+            ensure!(status >= 0, "Android seek failed (see GalleryXR)");
+            if status > 0 {
+                self.position = Some(pts);
+                gallery_position(&self.controls, pts);
+                if status == 2 {
+                    self.seek = -1;
+                    self.clock = Some(pts);
+                }
+            }
+            return Ok(self.position.is_some());
         }
-        // Each seek waits for the first actual video PTS before reanchoring PCM.
         // The output clock and XrTime have independent epochs. Only use XR
         // deltas for missing, unavailable, or already drained audio tracks.
-        let last = self.last_display.replace(time_ns).unwrap_or(time_ns);
+        let paused = paused && self.clock.is_some();
         let mut audio_active = false;
         if let Some(clock) = &mut self.clock {
             let hold =
@@ -314,6 +354,9 @@ impl Video {
                 stereo.is_some() || (0.0..=std::f32::consts::PI).contains(&radians),
                 "Invalid video arc"
             );
+            let before = Instant::now();
+            self.drain()?;
+            let gpu_us = before.elapsed().as_micros() as i64;
             if !self.step(predicted_ns)? {
                 return Ok(false);
             }
@@ -342,11 +385,14 @@ impl Video {
                         stereo.map_or(-1, i32::from),
                         predicted_ns,
                         radians,
+                        gpu_us,
                     );
                     Ok(())
                 })?;
             }
-            unsafe { xr_audio_present(self.audio, self.position.unwrap(), predicted_ns) };
+            if self.seek < 0 {
+                unsafe { xr_audio_present(self.audio, self.position.unwrap(), predicted_ns) };
+            }
             self.submitted = true;
             Ok(true)
         })();
@@ -367,9 +413,9 @@ impl Drop for Video {
             }
             return;
         }
-        unsafe { xr_audio_close(self.audio) };
         // A lost device has no further executing work.
         let _ = self.drain();
-        unsafe { xr_video_close(self.native) };
+        // The seek worker borrows the audio handle until joined.
+        unsafe { xr_video_close(self.native, self.audio) };
     }
 }

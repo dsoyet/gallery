@@ -1,6 +1,9 @@
 //! Windows DX12 playback, Android shared-device playback and portable Grid rendering.
 #[cfg(all(target_os = "android", feature = "xr"))]
 pub mod android;
+#[cfg(any(test, all(target_os = "android", feature = "xr")))]
+#[path = "android/seek.rs"]
+mod quest_seek;
 #[cfg(feature = "thumbnails")]
 pub mod schedule;
 #[cfg(feature = "thumbnails")]

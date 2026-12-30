@@ -444,8 +444,8 @@ Rust ARM64 target installed to build the library and run Clippy. The independent
 `Video::open` takes a local path, `Start::At`, the host's wgpu 31.0.1 Vulkan
 device and per-eye extent. The device needs Android hardware buffer import,
 foreign queue family ownership transfers and sampler YCbCr conversion. Use the
-returned `Player` for pause, resume, stop and coalesced 60-second seeks. Decode from the
-preceding sync sample to the target PTS. Call `Video::draw` every XR frame, including while paused,
+returned `Player` for pause, resume, stop and coalesced 60-second seeks. Before each draw, pass the stick state to `Video::set_scrubbing` (false on release or tracking loss).
+Repeated requests accumulate against the pending target. A single worker owns the codecs during seeks, previews the preceding sync image and decodes forward to the requested PTS on release. The render thread keeps drawing its last valid image until another is ready. Callers that never set the flag get asynchronous precise seeking. Call `Video::draw` every XR frame, including while paused,
 with predicted display time in nanoseconds and both eye matrices. Pass
 `None` for the spatial screen, `Some(false)` for left-first VR180 SBS and
 `Some(true)` for right-first. The host selects the layout. Forward the terminal
@@ -502,4 +502,10 @@ The XR renderer targets sRGB. SDR preserves the existing code values. PQ and HLG
 
 Use `Video::draw_curved` with the arguments of `Video::draw` and an additional horizontal angle from 0 to π in radians. Zero retains flat projection. Supply clip-from-screen matrices with local X and Z expressed in half-width units. The arc bends toward the viewer and keeps the centre fixed. VR180 ignores curvature. The same external image is sampled directly into both acquired eyes.
 
-Run `task check:xr` to build the Android renderer and compile its Vulkan shaders. On a desktop with OpenGL 4.3, `task test:xr-color` evaluates the same GLSL colour function on synthetic greys and colour bars and saves `dist/hdr-gpu.json`. For Quest use Look’s HDR fixtures and XR Operator test. Check the reported decoder, precision, transfer, colour spaces, eye order and captured patches separately.
+Run `task check:xr` to build the Android renderer and compile its Vulkan shaders. On a desktop with OpenGL 4.3, `task test:xr-color` evaluates the same GLSL colour function on synthetic greys and colour bars and saves `dist/hdr-gpu.json`. For Quest use existing tagged files on the headset and Look’s locked Operator workflow. Check the reported decoder, precision, transfer, colour spaces, eye order and captured patches separately.
+
+### Quest seek measurements (Look M21)
+
+The worker drops superseded images and primes PCM for the last generation. The XR owner waits for its submission fence before replacing an imported image. The decoder joins its worker before releasing audio or image-reader resources. Android Grid clients can borrow `Tile.view` to bind a cached thumbnail in both eye passes.
+
+Use existing headset files and configured shares read-only. Never generate or transfer acceptance media. Record missing formats and keep any necessary captures local. GalleryXR reports seek targets, flush, extractor, preview, refinement, settle, audio and XR timings in microseconds. The draw marker measures CPU recording of both eyes before submission. Predicted OpenXR intervals and recording intervals measure different clocks.

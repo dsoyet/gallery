@@ -48,7 +48,7 @@ struct Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        unsafe { xr_video_close(self.native.as_ptr()) }
+        unsafe { xr_video_close(self.native.as_ptr(), std::ptr::null_mut()) }
     }
 }
 

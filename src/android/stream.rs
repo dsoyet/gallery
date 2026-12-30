@@ -236,8 +236,8 @@ impl StreamOpen {
             {
                 let _ = self.release.recv();
             }
-            xr_audio_close(audio);
-            xr_video_close(native.as_ptr());
+            // Join the seek worker before destroying the audio it borrows.
+            xr_video_close(native.as_ptr(), audio);
         }
         Ok(())
     }
