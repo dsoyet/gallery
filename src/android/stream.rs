@@ -208,6 +208,7 @@ impl StreamOpen {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Cancelled");
         let [width, height] = self.size;
         let mut duration = 0;
+        let mut rejected = DecoderRejected::default();
         unsafe {
             let native = NonNull::new(xr_video_open(
                 raw,
@@ -218,8 +219,9 @@ impl StreamOpen {
                 0,
                 video_input.ptr(),
                 &mut duration,
+                &mut rejected,
             ))
-            .context("Video stream initialization failed")?;
+            .ok_or_else(|| rejected.or_message("Video stream initialization failed"))?;
             let audio = if self.cancel.load(Ordering::Relaxed) {
                 std::ptr::null_mut()
             } else {

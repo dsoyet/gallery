@@ -1,6 +1,6 @@
 //! Silent sparse sampling on a Grid worker. Only the XR thread submits to
 //! the Vulkan queue bound to the OpenXR session.
-use super::{vulkan, xr_video_close, xr_video_step};
+use super::{DecoderRejected, vulkan, xr_video_close, xr_video_step};
 use crate::schedule::{BATCH, PREVIEWS, sample_us};
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
@@ -30,6 +30,7 @@ unsafe extern "C" {
         bytes: i64,
         source: *mut c_void,
         duration: &mut i64,
+        rejected: &mut DecoderRejected,
     ) -> *mut c_void;
     fn xr_thumbnail_target(video: *mut c_void, target: vk::ImageView) -> i32;
     fn xr_thumbnail_draw(video: *mut c_void, cmd: vk::CommandBuffer, eye: i32);
@@ -154,6 +155,7 @@ impl Sampler {
         );
         let (device, family) = vulkan(&self.device)?;
         let mut duration = 0;
+        let mut rejected = DecoderRejected::default();
         let native = NonNull::new(unsafe {
             xr_thumbnail_open(
                 device,
@@ -164,9 +166,10 @@ impl Sampler {
                 bytes,
                 source.map_or(std::ptr::null_mut(), |s| s.ptr()),
                 &mut duration,
+                &mut rejected,
             )
         })
-        .context("Thumbnail decoder unavailable")?;
+        .ok_or_else(|| rejected.or_message("Thumbnail decoder unavailable"))?;
         let mut decoder = Decoder {
             native,
             target: None,

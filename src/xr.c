@@ -406,8 +406,13 @@ fail:
     return 0;
 }
 
+typedef struct {
+    int32_t width, height, status;
+} DecoderRejected;
+
 static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration, bool thumbnail) {
+                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
+                         DecoderRejected *rejected, bool thumbnail) {
     Video *v = calloc(1, sizeof(Video));
     if (!v) return NULL;
     v->device = device;
@@ -487,7 +492,12 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
                                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 3, &v->reader));
     ANativeWindow *window = NULL;
     MEDIA(AImageReader_getWindow(v->reader, &window));
-    MEDIA(AMediaCodec_configure(v->codec, format, window, NULL, 0));
+    media_status_t status = AMediaCodec_configure(v->codec, format, window, NULL, 0);
+    if (status != AMEDIA_OK) {
+        *rejected = (DecoderRejected){width, height, status};
+        LOG("AMediaCodec_configure failed: %d", status);
+        goto fail;
+    }
     MEDIA(AMediaCodec_start(v->codec));
     v->started = true;
     AMediaFormat_delete(format);
@@ -501,8 +511,9 @@ fail:
 static void *seek_worker(void *arg);
 
 Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                     int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration) {
-    Video *v = video_open(device, family, w, h, fd, bytes, source, duration, false);
+                     int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
+                     DecoderRejected *rejected) {
+    Video *v = video_open(device, family, w, h, fd, bytes, source, duration, rejected, false);
     if (!v) return NULL;
     Seek *s = &v->seek;
     if (pthread_mutex_init(&s->lock, NULL)) goto fail;
@@ -520,8 +531,9 @@ fail:
 }
 
 Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration) {
-    return video_open(device, family, w, h, fd, bytes, source, duration, true);
+                         int fd, int64_t bytes, AMediaDataSource *source, int64_t *duration,
+                         DecoderRejected *rejected) {
+    return video_open(device, family, w, h, fd, bytes, source, duration, rejected, true);
 }
 
 // Synchronous AImage acquisition waits on the producer fence. The previously

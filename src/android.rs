@@ -19,6 +19,38 @@ use std::{
 };
 use wgpu::{CommandEncoder, Device, PollType, TextureView, hal::api::Vulkan};
 
+/// The hardware decoder rejected this track during AMediaCodec_configure.
+/// A transient resource shortage can also cause this error.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct DecoderRejected {
+    pub width: i32,
+    pub height: i32,
+    pub status: i32,
+}
+
+impl std::fmt::Display for DecoderRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Hardware decoder rejected {}x{} (AMediaCodec_configure {})",
+            self.width, self.height, self.status
+        )
+    }
+}
+
+impl std::error::Error for DecoderRejected {}
+
+impl DecoderRejected {
+    fn or_message(self, fallback: &'static str) -> anyhow::Error {
+        if self.status == 0 {
+            anyhow::Error::msg(fallback)
+        } else {
+            self.into()
+        }
+    }
+}
+
 unsafe extern "C" {
     fn xr_video_open(
         device: vk::Device,
@@ -29,6 +61,7 @@ unsafe extern "C" {
         bytes: i64,
         source: *mut c_void,
         duration: &mut i64,
+        rejected: &mut DecoderRejected,
     ) -> *mut c_void;
     fn xr_video_step(
         video: *mut c_void,
@@ -112,6 +145,7 @@ impl Video {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len().try_into()?;
         let mut duration = 0;
+        let mut rejected = DecoderRejected::default();
         #[cfg(feature = "thumbnails")]
         let decoder = thumbnail::lock_decoder();
         let native = NonNull::new(unsafe {
@@ -124,9 +158,10 @@ impl Video {
                 bytes,
                 std::ptr::null_mut(),
                 &mut duration,
+                &mut rejected,
             )
         })
-        .context("MediaCodec initialization failed (see GalleryXR)")?;
+        .ok_or_else(|| rejected.or_message("MediaCodec initialization failed (see GalleryXR)"))?;
         let controls = Controls::default();
         if duration > 0 {
             controls.0.input.lock().unwrap().duration =
