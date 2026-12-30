@@ -35,6 +35,7 @@ unsafe extern "C" {
         matrices: &[[f32; 16]; 2],
         stereo: i32,
         predicted_ns: i64,
+        radians: f32,
     );
     fn xr_video_close(video: *mut c_void);
     fn xr_video_detach(video: *mut c_void);
@@ -290,7 +291,29 @@ impl Video {
         stereo: Option<bool>,
         predicted_ns: i64,
     ) -> Result<bool> {
+        unsafe { self.draw_curved(encoder, targets, matrices, stereo, predicted_ns, 0.) }
+    }
+
+    /// Like [Self::draw], with a horizontal arc in radians (0 to π).
+    /// Local Z uses the same units as X, with the screen centre at Z=0.
+    /// VR180 ignores curvature.
+    ///
+    /// # Safety
+    /// The encoder and view lifetime rules of [Self::draw] apply.
+    pub unsafe fn draw_curved(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        targets: &[TextureView; 2],
+        matrices: [[f32; 16]; 2],
+        stereo: Option<bool>,
+        predicted_ns: i64,
+        radians: f32,
+    ) -> Result<bool> {
         let result = (|| -> Result<bool> {
+            ensure!(
+                stereo.is_some() || (0.0..=std::f32::consts::PI).contains(&radians),
+                "Invalid video arc"
+            );
             if !self.step(predicted_ns)? {
                 return Ok(false);
             }
@@ -318,6 +341,7 @@ impl Video {
                         &matrices,
                         stereo.map_or(-1, i32::from),
                         predicted_ns,
+                        radians,
                     );
                     Ok(())
                 })?;

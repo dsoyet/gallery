@@ -44,9 +44,15 @@ typedef struct {
 
 typedef struct {
     float transform[16], crop[4], margin[2], aspect;
-    int32_t eye;
+    int32_t eye, transfer, primaries;
+    float peak, radians;
 } Params;
-_Static_assert(sizeof(Params) == 96, "xr.vert and xr.frag push constants");
+_Static_assert(sizeof(Params) == 112, "xr_params.glsl push constants");
+
+typedef struct {
+    int32_t standard, primaries, range, transfer;
+    uint16_t hdr10[12]; // CTA-861.3 Type 1, R/G/B/W xy, maximum, minimum, MaxCLL, MaxFALL
+} Color;
 
 typedef struct {
     VkDevice device;
@@ -69,7 +75,7 @@ typedef struct {
     VkSamplerYcbcrModelConversion model;
     VkSamplerYcbcrRange range;
     VkChromaLocation chroma_x, chroma_y;
-    int32_t standard, color_range;
+    Color track, color;
 
     Input input;
     AMediaCodec *codec;
@@ -157,17 +163,43 @@ static VkSamplerYcbcrModelConversion matrix_model(int32_t standard) {
     }
 }
 
+// Android ColorAspects primaries. Extended ColorStandard stores the matrix
+// and primaries separately, e.g. 77 is BT.709 coefficients with BT.2020 primaries.
+static int32_t color_primaries(int32_t standard) {
+    if (standard >= 64 && standard < 64 + 7 * 7) return (standard - 64) % 7;
+    switch (standard) {
+    case 1: return 1; // BT.709
+    case 2:
+    case 3: return 3; // BT.601 625
+    case 4:
+    case 5: return 4; // BT.601 525
+    case 6:
+    case 7: return 6; // BT.2020
+    default: return 0;
+    }
+}
+
 static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesANDROID *fmt,
                              const AHardwareBuffer_Desc *desc, VkDeviceSize bytes) {
+    const Color *c = &v->color;
     // MediaFormat color aspects describe the decoded pixels. Vulkan suggestions
     // supply defaults for omitted fields and the driver's actual chroma siting.
     if (buffer_bits(desc->format) ||
         fmt->suggestedYcbcrModel != VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY) {
-        VkSamplerYcbcrModelConversion model = matrix_model(v->standard);
+        VkSamplerYcbcrModelConversion model = matrix_model(c->standard);
         if (model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM) fmt->suggestedYcbcrModel = model;
-        if (v->color_range == 1) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
-        if (v->color_range == 2) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+        if (c->range == 1) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+        if (c->range == 2) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
     }
+    // Latch the transfer alongside this AImage. A later format change may
+    // arrive while an old image is still being presented (e.g. on a seek).
+    v->params.transfer = c->transfer;
+    v->params.primaries = c->primaries;
+    if (!c->primaries && fmt->suggestedYcbcrModel == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020)
+        v->params.primaries = 6;
+    unsigned peak = c->hdr10[10]; // MaxCLL, then mastering peak, in cd/m²
+    if (peak < 203 || peak > 10000) peak = c->hdr10[8];
+    v->params.peak = c->transfer == 6 && peak >= 203 && peak <= 10000 ? (float)peak : 1000.f;
     if (!(fmt->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         fmt->formatFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
     if (v->pipeline && (fmt->externalFormat != v->format ||
@@ -182,7 +214,10 @@ static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesAN
     v->chroma_y = fmt->suggestedYChromaOffset;
     LOG("%sbuffer format=0x%x bits=%u width=%u height=%u stride=%u bytes=%llu standard=%d range=%d",
         v->thumbnail ? "thumb " : "", desc->format, buffer_bits(desc->format), desc->width,
-        desc->height, desc->stride, (unsigned long long)bytes, v->standard, v->color_range);
+        desc->height, desc->stride, (unsigned long long)bytes, c->standard, c->range);
+    LOG("%scolor primaries=%d transfer=%d peak=%.0f output=%s",
+        v->thumbnail ? "thumb " : "", v->params.primaries, c->transfer, v->params.peak,
+        c->transfer == 6 ? "PQ-to-SDR" : c->transfer == 7 ? "HLG-to-SDR" : "SDR");
 }
 
 #define VIDEO_PUSH_BYTES sizeof(Params)
@@ -232,15 +267,33 @@ static void trace_flag(void *cookie, const char *key, const char *value, uint32_
     *(bool *)cookie = value[0] == 'D' || value[0] == 'V';
 }
 
-static void color_aspects(Video *v, AMediaFormat *format) {
+static Color color_aspects(Color c, AMediaFormat *format) {
     int32_t value;
-    // Keep recognized track aspects when output flags are absent or unknown.
-    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_STANDARD, &value) &&
-        matrix_model(value) != VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM)
-        v->standard = value;
+    // Rebuild from extractor/container defaults on each codec format change.
+    // A decoder that already mapped HDR to SDR must override the track transfer.
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_STANDARD, &value)) {
+        if (matrix_model(value) != VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM)
+            c.standard = value;
+        int32_t p = color_primaries(value);
+        if (p == 1 || p == 3 || p == 4 || p == 6) c.primaries = p;
+    }
     if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_RANGE, &value) &&
         (value == 1 || value == 2))
-        v->color_range = value;
+        c.range = value;
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_TRANSFER, &value) &&
+        value >= 1 && value <= 8)
+        c.transfer = value;
+    void *data;
+    size_t size;
+    if (AMediaFormat_getBuffer(format, AMEDIAFORMAT_KEY_HDR_STATIC_INFO, &data, &size) &&
+        data && size == 25 && *(const uint8_t *)data == 0) {
+        const uint8_t *p = (const uint8_t *)data + 1;
+        for (unsigned i = 0; i < 12; i++, p += 2) {
+            uint16_t field = p[0] | (p[1] << 8);
+            if (field) c.hdr10[i] = field;
+        }
+    }
+    return c;
 }
 
 static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
@@ -310,7 +363,10 @@ static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t 
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) && width > 0);
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height) && height > 0);
     AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, duration);
-    color_aspects(v, format);
+    v->color = v->track = color_aspects((Color){0}, format);
+    if (!thumbnail)
+        LOG("track standard=%d primaries=%d range=%d transfer=%d", v->track.standard,
+            v->track.primaries, v->track.range, v->track.transfer);
     int32_t profile = -1, level = -1, rate = 0;
     float fps = 0;
     AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_PROFILE, &profile);
@@ -448,7 +504,12 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
             if (chosen >= 0) break;
             AMediaFormat *format = AMediaCodec_getOutputFormat(v->codec);
             REQUIRE(format);
-            color_aspects(v, format);
+            v->color = color_aspects(v->track, format);
+            if (!v->thumbnail && v->color.transfer == 6) {
+                const uint16_t *h = v->color.hdr10;
+                LOG("HDR10 R=%u,%u G=%u,%u B=%u,%u W=%u,%u max=%u min=%u MaxCLL=%u MaxFALL=%u",
+                    h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11]);
+            }
             if (!v->thumbnail) LOG("output %s", AMediaFormat_toString(format));
             AMediaFormat_delete(format);
             v->format_changed = false;
@@ -530,7 +591,8 @@ int xr_thumbnail_target(Video *v, VkImageView target) {
 }
 
 void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int stereo,
-                   int64_t predicted_ns) {
+                   int64_t predicted_ns, float radians) {
+    v->params.radians = stereo < 0 ? radians : 0.f;
     // Acquire the populated gralloc image in GENERAL. UNDEFINED would
     // permit discarding decoder contents, including on a repeated frame.
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -556,7 +618,10 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pl, 0, 1, &v->set, 0, NULL);
         vkCmdPushConstants(cmd, v->pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(Params), &v->params);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        if (v->params.radians > 0.f)
+            vkCmdDraw(cmd, 6, 48, 0, 0);
+        else
+            vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }
     barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -597,6 +662,6 @@ void xr_thumbnail_draw(Video *v, VkCommandBuffer cmd, int eye) {
         matrix[0] = matrix[5] * viewport;
         matrix[10] = -1.f;
     }
-    xr_video_draw(v, cmd, matrix, eye, 0);
+    xr_video_draw(v, cmd, matrix, eye, 0, 0.f);
     v->params.aspect = aspect;
 }

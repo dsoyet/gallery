@@ -484,8 +484,7 @@ AVC, HEVC and AV1 use the same importer. The image crop and allocation
 dimensions define UVs. Recognized track or decoder color aspects select the
 matrix and range, with Vulkan suggestions for unspecified values. Both
 8-bit NV12 and 10-bit TP10 remain in their original external storage until
-sampling. The destination is sRGB. HDR display and tone mapping are outside
-this interface. For short diagnostics only, the Android log tag GalleryXR
+sampling. The destination is sRGB. For short diagnostics only, the Android log tag GalleryXR
 at D or V enables per-frame dequeue and stereo draw times on the next open.
 Restore the previous level afterwards.
 
@@ -494,3 +493,13 @@ Restore the previous level afterwards.
 The XR feature exposes android::ReadAt for fixed-length compressed streams. Implement size and read_at with bounded reads, EOF at the declared size, cancellation and I/O errors. Use Video::open_stream for an immediate Player, Video and StreamOpen. Pass the opener to a dedicated JVM-attached worker, open the input with opener.cancelled() and run it with an Arc of the reader. The worker owns the decoder slot through teardown. Continue drawing on the XR owner and drop Video on exit. Sampler::sample_stream accepts the same input for animated tiles.
 
 Two Media NDK extractors use independent cursors over the reader. Each track queues at most 32 compressed packets with 12 MiB for video and 1 MiB for audio, plus one bounded packet being extracted per track. Seek discards earlier generations. The XR thread never waits on an extractor read for this path. The original local file descriptor API remains available. Flat rendering clears outside the screen to transparent for MR underlays.
+
+## XR video colour and curved screens
+
+The container and bitstream aspects exposed by MediaExtractor seed each decoder format. Recognized MediaCodec output aspects override individual fields. The importer separates matrix and primaries using the [Android colour standard packing](https://android.googlesource.com/platform/frameworks/av/+/master/media/module/foundation/ColorUtils.cpp). Vulkan supplies missing YCbCr settings and chroma siting. The immutable sampler applies BT.601, BT.709 or BT.2020 non-constant luminance coefficients and full or limited range once. The AHardwareBuffer storage format provides the bit-depth diagnostic.
+
+The XR renderer targets sRGB. SDR preserves the existing code values. PQ and HLG share a floating-point GPU transform across window, VR180 and thumbnail draws. It converts HDR to linear light, maps source primaries to Rec.709 and compresses highlights and out-of-gamut colours before the sRGB store. PQ uses the 25-byte HDR10 static descriptor, preferring MaxCLL then the mastering peak within 203–10000 cd/m² and defaulting to 1000 cd/m². HLG uses a 1000 cd/m² reference display and system gamma 1.2. The log identifies `PQ-to-SDR` or `HLG-to-SDR`. This path does not provide native HDR presentation, Dolby Vision or HDR10+ dynamic metadata.
+
+Use `Video::draw_curved` with the arguments of `Video::draw` and an additional horizontal angle from 0 to π in radians. Zero retains flat projection. Supply clip-from-screen matrices with local X and Z expressed in half-width units. The arc bends toward the viewer and keeps the centre fixed. VR180 ignores curvature. The same external image is sampled directly into both acquired eyes.
+
+Run `task check:xr` to build the Android renderer and compile its Vulkan shaders. On a desktop with OpenGL 4.3, `task test:xr-color` evaluates the same GLSL colour function on synthetic greys and colour bars and saves `dist/hdr-gpu.json`. For Quest use Look’s HDR fixtures and XR Operator test. Check the reported decoder, precision, transfer, colour spaces, eye order and captured patches separately.

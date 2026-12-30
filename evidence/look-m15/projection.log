@@ -1,0 +1,44 @@
+12-30 19:38:23.588 17964 17987 I LookXR  : look_xr::shared::platform: Browser slot=0 shared_device=true shared_queue=true
+12-30 19:38:23.777 17964 18053 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:39:25.565 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=false CompositionLayerQuad=false quad_updates=60 CompositionLayerPassthroughFB=true panels=1 cylinders=1 mesh=false projection_front=false
+12-30 19:39:26.199 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=false CompositionLayerQuad=false quad_updates=61 CompositionLayerPassthroughFB=true panels=1 cylinders=1 mesh=false projection_front=false
+12-30 19:39:26.361 17964 17987 I GalleryXR: MediaCodec=c2.qti.avc.decoder hardware=1 video/avc 1024x512 duration_us=12000000 profile=8 level=512 fps=30.000
+12-30 19:39:26.382 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=true CompositionLayerQuad=false quad_updates=61 CompositionLayerPassthroughFB=true panels=1 cylinders=1 mesh=false projection_front=false
+12-30 19:39:26.424 17964 17987 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:39:26.463 17964 17987 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=1 PTS=1500000 predicted_ns=585512024881 eye_order=-1,-1
+12-30 19:39:26.464 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=true CompositionLayerQuad=false quad_updates=61 CompositionLayerPassthroughFB=true panels=0 cylinders=0 mesh=false projection_front=true
+12-30 19:39:27.170 17964 17987 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=0 focus=0 center=[0.28889567, 1.613668, -1.4884635] rotation=[0.3727576, -0.058702458, -0.028279131, 0.9256382] width=2.0312705 curve=1.2 immersive=true
+12-30 19:39:27.321 17964 17987 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=60 PTS=1566666 predicted_ns=586400862088 eye_order=0,1
+12-30 19:39:39.086 17964 17987 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=0 focus=0 center=[0.28889567, 1.613668, -1.4884635] rotation=[0.3727576, -0.058702458, -0.028279131, 0.9256382] width=2.0312705 curve=1.2 immersive=false
+12-30 19:39:39.087 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=true CompositionLayerQuad=false quad_updates=61 CompositionLayerPassthroughFB=true panels=0 cylinders=0 mesh=false projection_front=true
+12-30 19:39:39.823 17964 17987 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=960 PTS=1566666 predicted_ns=598900185994 eye_order=-1,-1
+12-30 19:39:39.882 17964 17987 I GalleryXR: close imported=3 rendered=962 decoded=19 dropped=0 preroll=15
+12-30 19:39:39.884 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=true CompositionLayerQuad=false quad_updates=62 CompositionLayerPassthroughFB=true panels=1 cylinders=1 mesh=false projection_front=false
+12-30 19:39:39.889 17964 17987 I LookXR  : xr_runtime::runtime: Submitted CompositionLayerProjection=false CompositionLayerQuad=false quad_updates=62 CompositionLayerPassthroughFB=true panels=1 cylinders=1 mesh=false projection_front=false
+12-30 19:41:51.117 19922 19950 I LookXR  : look_xr::shared::platform: Browser slot=0 shared_device=true shared_queue=true
+12-30 19:41:51.336 19922 20014 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:41:51.393 19922 20014 I LookXR  : look_xr::shared::source: SMB media close bytes=262144 read_us=27712 cached_blocks=1
+12-30 19:41:54.022 19922 19950 I LookXR  : look_xr::shared::platform: Browser slot=1 shared_device=true shared_queue=true
+12-30 19:41:54.082 19922 20050 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:41:54.986 19922 20050 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:42:24.034 19922 19950 I LookXR  : look_xr::shared::platform: Video open /SMB/e73f966a67602ff2/SMB/1.mp4
+12-30 19:42:24.127 19922 20304 I GalleryXR: MediaCodec=c2.qti.avc.decoder hardware=1 video/avc 1024x512 duration_us=12000000 profile=8 level=512 fps=30.000
+12-30 19:42:24.228 19922 19950 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:42:24.261 19922 19950 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=1 PTS=1500000 predicted_ns=763305173200 eye_order=-1,-1
+12-30 19:42:24.261 19922 19950 I LookXR  : look_xr::shared::platform: SMB media first_draw bytes=524288 elapsed_us=226491
+12-30 19:42:40.255 19922 19950 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=0 focus=0 center=[0.00063604116, 1.4516816, -1.3786249] rotation=[0.37356767, 0.0016458114, -0.004115359, 0.92759234] width=2.1180904 curve=0 immersive=true
+12-30 19:42:40.255 19922 19950 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=1 focus=0 center=[1.5005662, 1.0955486, -1.0273725] rotation=[0.3435567, -0.35345376, -0.14676027, 0.85761344] width=0.7272109 curve=0 immersive=false
+12-30 19:42:40.920 19922 19950 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=1200 PTS=1500000 predicted_ns=779998721348 eye_order=0,1
+12-30 19:42:51.378 19922 19950 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=0 focus=0 center=[0.00063604116, 1.4516816, -1.3786249] rotation=[0.37356767, 0.0016458114, -0.004115359, 0.92759234] width=2.1180904 curve=0 immersive=false
+12-30 19:42:51.378 19922 19950 I LookXR  : look_xr::shared::xr_backend: Window immersive slot=1 focus=0 center=[1.5005662, 1.0955486, -1.0273725] rotation=[0.3435567, -0.35345376, -0.14676027, 0.85761344] width=0.7272109 curve=0 immersive=false
+12-30 19:42:51.754 19922 19950 I GalleryXR: wgpu Vulkan AHB -> XR x2 frame=1980 PTS=1500000 predicted_ns=790831460825 eye_order=-1,-1
+12-30 19:43:07.559 19922 19950 I LookXR  : look_xr::shared::grid: Video busy, keeping Grid
+12-30 19:43:08.173 19922 20304 I GalleryXR: close imported=1 rendered=3160 decoded=17 dropped=0 preroll=15
+12-30 19:43:08.173 19922 20304 I LookXR  : look_xr::shared::source: SMB media close bytes=786432 read_us=48906 cached_blocks=3
+12-30 19:43:09.254 19922 19950 I LookXR  : look_xr::shared::platform: Video open /storage/emulated/0/Android/data/com.dsoyet.look.test/files/local/1.mp4
+12-30 19:43:09.271 19922 19950 I GalleryXR: MediaCodec=c2.qti.avc.decoder hardware=1 video/avc 1024x512 duration_us=12000000 profile=8 level=512 fps=30.000
+12-30 19:43:09.332 19922 19950 I GalleryXR: AHB format=0 external=506 model=2 range=1 chroma=1,1 flags=8ff881
+12-30 19:43:09.875 19922 19950 I GalleryXR: close imported=12 rendered=35 decoded=28 dropped=0 preroll=15
+12-30 19:43:09.875 19922 19950 I LookXR  : look_xr::shared::grid: Grid release jobs=0 cache_bytes=4915200
+12-30 19:43:09.876 19922 19950 I LookXR  : xr_runtime::panels: Panel released slot=1
+12-30 19:43:09.876 19922 19950 I LookXR  : look_xr::shared::xr_backend: Window close slot=1

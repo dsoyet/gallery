@@ -8,6 +8,6 @@ publish = false
 
 [dependencies]
 gallery = { git = "https://github.com/dsoyet/gallery", default-features = false }
-wgpu = { version = "31", default-features = false, features = ["std", "dx12"] }
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "dx12"] }
 winit = "0.30"
 pollster = "0.4"

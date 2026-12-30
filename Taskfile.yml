@@ -129,6 +129,10 @@ tasks:
     deps: [install:android]
     cmds:
       - pwsh -NoProfile -File android/bench.ps1 {{.CLI_ARGS}}
+  test:xr-color:
+    desc: Check SDR, PQ and HLG GLSL with synthetic vectors on a desktop GPU
+    cmds:
+      - uv run --no-project android/test_xr_color.py
   check:xr:
     cmds:
       - cargo clippy --locked --lib --target aarch64-linux-android --no-default-features --features thumbnails,xr -- -D warnings

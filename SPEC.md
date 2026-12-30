@@ -119,3 +119,8 @@ gallery D:\Videos --animated --interval 1.5
 
 ## Look M14 网络媒体输入
 Android 保留本地文件快速路径，增加只读随机媒体输入（长度、按偏移读取、取消、错误），播放和缩略图可共享此接口。通过 Media NDK 数据源在工作线程解复用压缩字节，限制缓存并处理 Seek、超时、中断及退出。不预下载整个视频。保持 MediaCodec、AHardwareBuffer、Vulkan、AAudio 和单设备直接采样，wgpu 31.0.1。Windows 原有接口、性能与零拷贝保持。用 Look 在 Quest 3 验证 SMB 普通视频、VR180、动态缩略图 PTS、暂停继续、Seek、同步、断连及 4K60/8K60 Main10 短播，记录首帧、吞吐、帧率、丢帧、缓冲和复制边界，区分网络与解码瓶颈。
+
+## Look M15–M18 Android 媒体
+在 b3c1626 上沿用 wgpu 31.0.1、单 Vulkan 设备、MediaCodec → AHardwareBuffer 直接采样、AAudio 和本地/SMB 压缩输入，保持 Windows DX12、D3D12VA、WinMM 与 Surface 交接。M15 补充轨道/容器、解码输出与实际外部图像的色彩来源与优先级。区分 BT.601、709、2020 矩阵和原色、全/限幅、8/10 位、SDR、PQ、HLG 和 HDR10 静态元数据。采样器和 GPU 着色器只校正一次，保留 SDR 及高精度处理，按 XR 明确协商的目标输出，无原生 HDR 传递契约时做 GPU HDR 到 SDR 映射。不含 Dolby Vision、HDR10+、复杂校准。禁止视频 CPU 回读上传、提前八位量化和多余 GPU 复制。
+M16 输入留给应用。M17 保留 Video::draw，增加 draw_curved 接收相同眼矩阵、时间、立体参数及末尾水平弧度，零为平面，普通视频按窗口弧度绘制，VR180 忽略曲率，复用色彩逻辑。M18 各窗口共享缩略图采样与单视频解码限制，正式播放抢占采样，保留一份音频焦点，取消时释放媒体资源。
+通过 CS64 Release、单测和 Clippy，使用 Look 串行在 Quest 3 验证有标记的 SDR/HDR10/HLG 和全/限幅、灰阶、色条、高光、普通/曲面及 VR180、实际硬解和采样、关窗与播放互斥。记录运行时能力，区分映射与原生 HDR。沿用本地及 SMB 8K60 Main10 和 Windows 短回归边界。

@@ -86,6 +86,8 @@ fn android() {
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let glslc = ndk.join("shader-tools").join(host).join("glslc");
+    println!("cargo:rerun-if-changed=src/xr_params.glsl");
+    println!("cargo:rerun-if-changed=src/xr_color.glsl");
     for stage in ["vert", "frag"] {
         let file = format!("src/xr.{stage}");
         println!("cargo:rerun-if-changed={file}");
