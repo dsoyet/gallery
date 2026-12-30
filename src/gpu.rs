@@ -26,9 +26,9 @@ impl Gpu {
         let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
             unreachable!()
         };
-        let instance = Instance::new(&InstanceDescriptor {
+        let instance = Instance::new(InstanceDescriptor {
             backends: Backends::DX12,
-            ..Default::default()
+            ..InstanceDescriptor::new_without_display_handle()
         });
         // The target stays alive with the HWND. wgpu retains its own visual reference.
         let (composition, target, surface) = unsafe {
@@ -105,8 +105,13 @@ impl Gpu {
         n: usize,
         position: f32,
         tiles: impl Iterator<Item = (usize, &'a Tile)>,
-    ) -> Result<(), SurfaceError> {
-        let frame = self.surface.get_current_texture()?;
+    ) -> Result<(), CurrentSurfaceTexture> {
+        let frame = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
+                frame
+            }
+            status => return Err(status),
+        };
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
 
@@ -133,7 +138,7 @@ impl Gpu {
         }
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
-        frame.present();
+        self.queue.present(frame);
         Ok(())
     }
 }

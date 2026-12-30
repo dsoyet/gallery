@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use wgpu::CurrentSurfaceTexture;
 use windows::core::Interface;
 
 /// Coordinates for a centered, rotated cover crop. Input offsets are relative to the cell center.
@@ -379,8 +380,11 @@ struct Session {
     geometry: (f32, f32, i32),
     #[cfg(feature = "bench")]
     test_player: Controls,
-    surface: Arc<wgpu::Surface<'static>>,
+    // Discard any unpresented frame before releasing the surface and queue.
     frame: Option<wgpu::SurfaceTexture>,
+    surface: Arc<wgpu::Surface<'static>>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
     started: Instant,
     submitted: usize,
     limit: i32,
@@ -433,8 +437,11 @@ extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
     // A superseded draw keeps its back buffer. Reuse it on the same queue
     // without consuming another DXGI frame latency token before Present.
     if s.frame.is_none() {
-        let Ok(frame) = s.surface.get_current_texture() else {
-            return std::ptr::null_mut();
+        let frame = match s.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => {
+                frame
+            }
+            _ => return std::ptr::null_mut(),
         };
         if s.submitted == 0 {
             let (aspect, angle, mirror) = s.geometry;
@@ -448,6 +455,8 @@ extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
         }
         s.frame = Some(frame);
     }
+    // The session owns the acquired texture until the native draw is submitted
+    // or abandoned. The renderer only borrows its ID3D12Resource.
     unsafe {
         s.frame
             .as_ref()
@@ -461,7 +470,13 @@ extern "C" fn acquire(s: &mut Session, k: &mut [f32; 24]) -> *mut c_void {
 extern "C" fn present_frame(s: &mut Session, ok: i32) {
     let frame = s.frame.take().unwrap();
     if ok != 0 {
-        frame.present();
+        // SAFETY: The native full-screen draw writes every pixel and restores
+        // PRESENT on this same queue. Prevent wgpu from clearing that work.
+        unsafe { frame.texture.mark_externally_initialized() };
+        s.queue.present(frame);
+        // Native draws bypass Queue::submit. Retire wgpu's internal present
+        // submissions without waiting for the GPU, including on VR redraws.
+        let _ = s.device.poll(wgpu::PollType::Poll);
         if ok == 2 {
             return;
         }
@@ -557,7 +572,7 @@ fn option(name: &str) -> i32 {
     }
 }
 impl Player {
-    /// Start on a worker. Supply a matching wgpu 26 DX12 pair and a configured
+    /// Start on a worker. Supply a matching wgpu 31 DX12 pair and a configured
     /// Bgra8Unorm surface (no outstanding frame). Until done runs on the worker,
     /// only the player may acquire, present or reconfigure this surface.
     /// Return errors cover setup. Playback errors arrive via State::Failed.
@@ -599,9 +614,6 @@ impl Player {
             }
             (hal.raw_device().clone(), q.as_raw().clone())
         };
-        // wgpu presentation upgrades a weak queue reference. Raw COM references
-        // alone cannot keep that queue alive when the host drops its handles.
-        let gpu = (device.clone(), queue.clone());
         let player = Controls::default();
         let handle = Self {
             controls: player.clone(),
@@ -610,10 +622,12 @@ impl Player {
         let mut session = Session {
             #[cfg(feature = "bench")]
             test_player: player.clone(),
+            frame: None,
             surface,
+            queue: queue.clone(),
+            device: device.clone(),
             projection,
             geometry: (1., 0., 0),
-            frame: None,
             started,
             submitted: 0,
             limit: option("PLAY_FRAMES"),
@@ -656,7 +670,7 @@ impl Player {
                     }
                 }
                 drop(session);
-                drop((dev, q, gpu));
+                drop((dev, q));
                 let state = {
                     let mut v = player.0.input.lock().unwrap();
                     let state = if v.result < 0 {

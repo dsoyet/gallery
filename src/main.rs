@@ -394,17 +394,18 @@ impl App {
                 #[cfg(feature = "bench")]
                 self.measure(el, first, end);
             }
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
                 let s = g.window.inner_size();
                 g.resize(s.width, s.height);
                 g.window.request_redraw();
                 self.schedule();
             }
-            Err(wgpu::SurfaceError::Timeout) => {
+            Err(wgpu::CurrentSurfaceTexture::Timeout) => {
                 g.window.request_redraw();
             }
+            Err(wgpu::CurrentSurfaceTexture::Occluded) => {}
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("Surface acquisition failed: {e:?}");
                 el.exit();
             }
         }

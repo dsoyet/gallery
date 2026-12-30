@@ -26,9 +26,9 @@ impl ApplicationHandler<State> for Host {
                 .unwrap(),
         );
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let surface = Arc::new(instance.create_surface(window).unwrap());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

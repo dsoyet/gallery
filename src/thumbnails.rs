@@ -166,16 +166,16 @@ impl Renderer {
             label: None,
             layout: None,
             cache: None,
-            multiview: None,
+            multiview_mask: None,
             vertex: VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[VertexBufferLayout {
+                buffers: &[Some(VertexBufferLayout {
                     array_stride: 32,
                     step_mode: VertexStepMode::Vertex,
                     attributes: &vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Float32x2,3=>Float32x2],
-                }],
+                })],
             },
             fragment: Some(FragmentState {
                 module: &shader,
@@ -260,6 +260,7 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
+                    texture_binding_view_dimension: None,
                     format,
                     usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
                     view_formats: &[],
@@ -307,6 +308,7 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
+                    texture_binding_view_dimension: None,
                     format: self.format,
                     usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
@@ -391,7 +393,7 @@ impl Renderer {
                 let period = self.queue.get_timestamp_period();
                 read.slice(..).map_async(MapMode::Read, move |result| {
                     if result.is_ok() {
-                        let view = data.slice(..).get_mapped_range();
+                        let view = data.slice(..).get_mapped_range().unwrap();
                         let times: &[u64] = bytemuck::cast_slice(&view);
                         eprintln!(
                             "projection_ns={}",

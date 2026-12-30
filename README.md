@@ -53,7 +53,7 @@ Use the same wgpu major version throughout the host.
 ```toml
 [dependencies]
 gallery = { git = "https://github.com/dsoyet/gallery", default-features = false }
-wgpu = { version = "26", default-features = false, features = ["std", "dx12"] }
+wgpu = { version = "31", default-features = false, features = ["std", "dx12"] }
 ```
 
 To pin the library, add `rev = "<full commit SHA>"` inside the gallery table.
@@ -282,6 +282,33 @@ surface acquisition and draw through present. They measure CPU elapsed
 time, including waits. GPU execution can overlap these calls. Audio starts
 opening at Space. audio_wait_us captures any remaining initialization after
 the first present. The video clock starts when the audio device resumes.
+
+### Windows wgpu 31 acceptance
+
+CS64, RTX 4080 Laptop GPU, 2560×1600 FIFO, FFmpeg 9.1, Release.
+Short runs used the same local fixtures on `24e78ef` and wgpu 31.0.1.
+Rates and intervals measure application submissions.
+
+| Check | wgpu 26 | wgpu 31 |
+| --- | ---: | ---: |
+| 8K60 HEVC Main 10, 300 frames, FPS | 59.998 | 59.999 |
+| 8K60 interval P50 / P95 / P99 (ms) | 16.946 / 17.370 / 18.393 | 16.930 / 17.267 / 17.879 |
+| 8K60 peak working set / dedicated GPU memory (MiB) | 761 / 1210 | 769 / 1082 |
+| 7680×3840 VR180, 3.5 s drag, view updates/s | 240.013 | 240.017 |
+| VR180 interval P99 (ms) / peak working set (MiB) | 4.402 / 388 | 4.419 / 390 |
+| Animated 2×2 / 3×3 warm throughput (frames/s) | 101.8 / 204.1 | 103.6 / 210.2 |
+| Animated 2×2 / 3×3 drag P99 (ms) | 4.442 / 4.541 | 4.754 / 4.522 |
+
+`task playback FRAMES=300 -- target/reg8` confirmed D3D12VA P010
+direct sampling on both versions, zero video upload and copy bytes, exact
+starting PTS, no drops or repeats and successful preview restoration.
+`task view MS=3500 -- target/regvr` exercised 631 view redraws on each.
+`task bench -- target/1080` completed all four grid modes on 36 clips
+without failed slots. The animated color fixture cycled through ten levels.
+The 1080p60 H.264 check submitted 120 frames without drops.
+`task test` passed all 10 tests, formatting and Clippy. Release builds
+passed for the app, playback-only library, library with just `thumbnails`
+and the standalone host.
 
 ### Reproduce the synthetic 8K soak
 
