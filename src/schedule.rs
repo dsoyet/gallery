@@ -1,3 +1,5 @@
+pub mod budget;
+
 pub const PREVIEWS: usize = 10;
 // Subsequent jobs start at 1, 4 and 7. A page change drops their results.
 pub const BATCH: usize = 3;

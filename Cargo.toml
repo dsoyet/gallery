@@ -11,16 +11,20 @@ unicode-normalization = "0.1"
 winit = { version = "0.30", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", optional = true }
+blake3 = { version = "1", optional = true, features = ["pure"] }
+zstd = { version = "0.13", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "dx12"] }
-windows = "0.62"
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "vulkan"] }
 
 anyhow = { version = "1", optional = true }
 ash = { version = "0.38", optional = true }
+libc = { version = "0.2", optional = true }
 
 [build-dependencies]
 cc = "1"
@@ -34,7 +38,7 @@ default = ["app"]
 xr = ["android"]
 xr-startup-test = ["xr"]
 android = ["dep:anyhow", "dep:ash"]
-thumbnails = ["dep:bytemuck", "wgpu/wgsl"]
+thumbnails = ["dep:bytemuck", "wgpu/wgsl", "dep:blake3", "dep:zstd", "dep:windows-sys", "dep:libc"]
 app = [
     "dep:winit", "dep:pollster", "thumbnails",
     "windows/Win32_Graphics_DirectComposition", "windows/Win32_Graphics_Dxgi",

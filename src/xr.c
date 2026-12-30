@@ -7,6 +7,7 @@
 #include <media/NdkMediaCodec.h>
 #include "xr_input.h"
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/system_properties.h>
 #include <time.h>
@@ -126,6 +127,7 @@ typedef struct {
     VkSamplerYcbcrRange range;
     VkChromaLocation chroma_x, chroma_y;
     AImage *current;
+    uint64_t imported_bytes;
     Color latched;
     Seek seek;
     // The seek worker owns decoder errors until it publishes failure under
@@ -149,6 +151,12 @@ typedef struct {
     bool first, report;
     Params params;
 } Video;
+
+static _Atomic uint64_t decoder_bytes;
+
+uint64_t xr_decoder_bytes(void) {
+    return atomic_load_explicit(&decoder_bytes, memory_order_relaxed);
+}
 
 DecoderError xr_video_error(Video *v) {
     return v->render_error.kind ? v->render_error : v->decoder_error;
@@ -179,6 +187,10 @@ static void release_image(Video *v) {
     clear_slot(v->device, v->slots);
     if (v->current) AImage_delete(v->current);
     v->current = NULL;
+    if (v->imported_bytes) {
+        atomic_fetch_sub_explicit(&decoder_bytes, v->imported_bytes, memory_order_relaxed);
+        v->imported_bytes = 0;
+    }
 }
 
 static void clear_pipeline(Video *v) {
@@ -259,6 +271,8 @@ static int32_t color_primaries(int32_t standard) {
 
 static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesANDROID *fmt,
                              const AHardwareBuffer_Desc *desc, VkDeviceSize bytes) {
+    v->imported_bytes = bytes;
+    atomic_fetch_add_explicit(&decoder_bytes, bytes, memory_order_relaxed);
     const Color *c = &v->latched;
     // MediaFormat color aspects describe the decoded pixels. Vulkan suggestions
     // supply defaults for omitted fields and the driver's actual chroma siting.
@@ -702,7 +716,17 @@ static int decode(Video *v, int64_t clock, int64_t *pending_seek, int paused,
         if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
         int64_t flush = mono_ns();
         STARTUP("seek");
-        if (!input_seek(&v->input, seek)) {
+        // An MP4 sync point can round down to the requested microsecond.
+        // Query just beyond it on first local Surface playback. Never advance
+        // the actual presentation floor or accept a later index position.
+        bool inclusive = v->surface && !v->thumbnail && !v->decoded &&
+                         !v->input.packets && seek > 0 && seek < INT64_MAX;
+        bool located = input_seek(&v->input, seek + inclusive);
+        if (inclusive) {
+            int64_t sync = located ? AMediaExtractor_getSampleTime(v->input.extractor) : -1;
+            if (sync < 0 || sync > seek) located = input_seek(&v->input, seek);
+        }
+        if (!located) {
             v->decoder_error.kind = DEC_READ;
             goto fail;
         }

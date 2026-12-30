@@ -1,7 +1,8 @@
 //! Silent sparse sampling on a Grid worker. Only the XR thread submits to
 //! the Vulkan queue bound to the OpenXR session.
 use super::{
-    DecoderError, DecoderErrorKind, vulkan, xr_video_close, xr_video_error, xr_video_step,
+    DecoderError, DecoderErrorKind, vulkan, xr_video_close, xr_video_detach, xr_video_error,
+    xr_video_step,
 };
 use crate::schedule::{BATCH, PREVIEWS, batch_len, sample_us};
 use anyhow::{Context, Result, bail, ensure};
@@ -13,8 +14,8 @@ use std::{
     path::Path,
     ptr::NonNull,
     sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -23,6 +24,7 @@ use std::{
 use wgpu::{hal::api::Vulkan, *};
 
 unsafe extern "C" {
+    fn xr_decoder_bytes() -> u64;
     #[cfg(feature = "xr-startup-test")]
     fn xr_thumbnail_trace(stage: u32, value: u64);
     fn xr_thumbnail_open(
@@ -65,7 +67,7 @@ pub(super) fn reserve_decoder(cancelled: impl Fn() -> bool) -> Result<MutexGuard
 struct Decoder {
     native: NonNull<c_void>,
     // Keep the attachment alive until its VkFramebuffer is destroyed.
-    target: Option<TextureView>,
+    target: Option<(TextureView, Inflight)>,
     retiring: bool,
 }
 // A timed-out decoder moves exclusively to its submission completion
@@ -84,6 +86,18 @@ impl Drop for Decoder {
 pub struct Picture {
     pub view: TextureView,
     pub pts_us: i64,
+    _inflight: Inflight,
+}
+
+struct Inflight {
+    total: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 struct Submission {
@@ -95,6 +109,7 @@ pub struct Sampler {
     device: Device,
     queue: Queue,
     pending: Mutex<Option<Submission>>,
+    inflight: Arc<AtomicU64>,
     closed: AtomicBool,
     segment_sync: bool,
 }
@@ -105,9 +120,84 @@ impl Sampler {
             device: device.clone(),
             queue: queue.clone(),
             pending: Mutex::default(),
+            inflight: Arc::default(),
             closed: AtomicBool::new(false),
             segment_sync: false,
         }
+    }
+
+    fn track(&self, texture: &Texture) -> Inflight {
+        let bytes = crate::thumbnails::texture_bytes(texture);
+        self.inflight.fetch_add(bytes, Ordering::Relaxed);
+        Inflight {
+            total: self.inflight.clone(),
+            bytes,
+        }
+    }
+
+    /// Includes completed pictures still queued for the host and targets
+    /// retained by the GPU after a timeout.
+    pub fn inflight_bytes(&self) -> u64 {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
+    /// Imported AHardwareBuffers for playback and sampling across the process.
+    /// MediaCodec's private reference pool is outside this measurement.
+    pub fn decoder_bytes(&self) -> u64 {
+        unsafe { xr_decoder_bytes() }
+    }
+
+    pub fn restored(&self, view: TextureView, pts_us: i64) -> Picture {
+        Picture {
+            _inflight: self.track(view.texture()),
+            view,
+            pts_us,
+        }
+    }
+
+    /// Upload only the final-size RGBA8 cache entry. The next host submission
+    /// orders this write before the first draw on the existing queue.
+    pub fn restore_rgba(
+        &self,
+        pixels: &[u8],
+        [width, height]: [u32; 2],
+        pts: i64,
+    ) -> Result<Picture> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        ensure!(
+            (1..=limit).contains(&width)
+                && (1..=limit).contains(&height)
+                && pixels.len() as u64 == 4 * u64::from(width) * u64::from(height),
+            "Invalid cached thumbnail"
+        );
+        let size = Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: Some("Cached thumbnail"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[TextureFormat::Rgba8UnormSrgb],
+            texture_binding_view_dimension: None,
+        });
+        let picture = self.restored(texture.create_view(&Default::default()), pts);
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            pixels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: None,
+            },
+            size,
+        );
+        Ok(picture)
     }
 
     /// Prefer the preceding sync sample only inside its own time slice.
@@ -190,14 +280,25 @@ impl Sampler {
         size: [u32; 2],
         cancel: &std::sync::Arc<AtomicBool>,
     ) -> Result<Vec<Option<Picture>>> {
-        let source = super::stream::Source::new(reader, cancel.clone(), Default::default())?;
-        let result = self.decode(
-            (-1, 0, Some(&source)),
+        self.sample_stream_range(
+            reader,
             first..first.saturating_add(batch_len(first, frames)),
             frames,
             size,
             cancel,
-        );
+        )
+    }
+
+    pub fn sample_stream_range(
+        &self,
+        reader: Arc<dyn super::ReadAt>,
+        range: std::ops::Range<usize>,
+        frames: usize,
+        size: [u32; 2],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<Option<Picture>>> {
+        let source = super::stream::Source::new(reader, cancel.clone(), Default::default())?;
+        let result = self.decode((-1, 0, Some(&source)), range, frames, size, cancel);
         ensure!(!source.failed(), DecoderErrorKind::Read.error());
         result
     }
@@ -267,13 +368,13 @@ impl Sampler {
             let picture = loop {
                 ensure!(!self.stopped(cancel), "Cancelled");
                 if Instant::now() >= deadline {
+                    rejected.kind = DecoderErrorKind::ThumbnailTimeout;
                     return Err(rejected.or_message("Thumbnail decode timeout"));
                 }
                 match unsafe { xr_video_step(native.as_ptr(), -1, &mut seek, 0, &mut pts) } {
                     0 => thread::sleep(Duration::from_millis(1)),
                     1 => {
-                        let view = self.render(&mut decoder, width, height, cancel)?;
-                        break Some(Picture { view, pts_us: pts });
+                        break Some(self.render(&mut decoder, width, height, pts, cancel)?);
                     }
                     2 => break None,
                     _ => bail!(unsafe { xr_video_error(native.as_ptr()) }),
@@ -289,8 +390,9 @@ impl Sampler {
         lease: &mut Option<Decoder>,
         width: u32,
         height: u32,
+        pts_us: i64,
         cancel: &AtomicBool,
-    ) -> Result<TextureView> {
+    ) -> Result<Picture> {
         let srgb = TextureFormat::Rgba8UnormSrgb;
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("Video thumbnail"),
@@ -303,10 +405,13 @@ impl Sampler {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
             view_formats: &[srgb],
             texture_binding_view_dimension: None,
         });
+        let inflight = self.track(&texture);
         let target = texture.create_view(&TextureViewDescriptor {
             format: Some(srgb),
             ..Default::default()
@@ -338,7 +443,7 @@ impl Sampler {
                 xr_thumbnail_target(video, handle) == 1,
                 xr_video_error(video)
             );
-            decoder.target = Some(target);
+            decoder.target = Some((target, inflight));
             draw.as_hal_mut::<Vulkan, _, _>(|hal| -> Result<()> {
                 let cmd = hal.context("Expected Vulkan encoder")?.raw_handle();
                 xr_thumbnail_draw(video, cmd, -2);
@@ -395,7 +500,13 @@ impl Sampler {
         unsafe {
             xr_thumbnail_trace(2, submitted.elapsed().as_micros() as u64)
         };
-        // The shared Canvas consumes nonlinear RGB via its unorm view.
-        Ok(texture.create_view(&Default::default()))
+        // The submission is complete. Return the AHB before seeking again.
+        unsafe { xr_video_detach(video) };
+        let (_, inflight) = decoder.target.take().unwrap();
+        Ok(Picture {
+            view: texture.create_view(&Default::default()),
+            pts_us,
+            _inflight: inflight,
+        })
     }
 }

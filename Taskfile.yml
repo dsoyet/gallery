@@ -1,6 +1,9 @@
 version: '3'
 
 env:
+  CC_aarch64_linux_android: '{{.ANDROID_NDK_HOME}}/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe'
+  CFLAGS_aarch64_linux_android: '--target=aarch64-linux-android30'
+  AR_aarch64_linux_android: '{{.ANDROID_NDK_HOME}}/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe'
   FFMPEG_DIR: '{{.ROOT_DIR}}/target/ffmpeg-9.1-full_build-shared'
 
 tasks:

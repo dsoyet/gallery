@@ -149,7 +149,17 @@ impl App {
             }
             2 => {
                 if (first..end).all(ready) {
-                    eprintln!("hit_us={}", b.since.elapsed().as_micros());
+                    if !b.settled {
+                        eprintln!("hit_us={}", b.since.elapsed().as_micros());
+                        b.settled = true;
+                    }
+                    if option("CACHE_TEST") != 0 {
+                        if !self.busy.is_empty() || (self.frames > 1 && self.tick == 0) {
+                            return;
+                        }
+                        eprintln!("hot_start={} active_slot={}", self.cache.len(), self.tick);
+                    }
+                    b.settled = false;
                     b.advance()
                 }
             }

@@ -19,6 +19,33 @@ use std::{
 };
 use wgpu::{CommandEncoder, Device, PollType, TextureView, hal::api::Vulkan};
 
+/// Budget and usage of the largest local heap. Query only the host's device.
+pub fn memory_budget(device: &Device) -> Option<(u64, u64)> {
+    let hal = unsafe { device.as_hal::<Vulkan>() }?;
+    if !hal
+        .enabled_device_extensions()
+        .contains(&ash::ext::memory_budget::NAME)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // Both structs are live throughout this Vulkan 1.1 query.
+    unsafe {
+        hal.shared_instance()
+            .raw_instance()
+            .get_physical_device_memory_properties2(hal.raw_physical_device(), &mut props);
+    }
+    let memory = props.memory_properties;
+    let (index, _) = memory.memory_heaps[..memory.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)?;
+    let bytes = budget.heap_budget[index];
+    (bytes != 0).then_some((bytes, budget.heap_usage[index]))
+}
+
 /// The hardware decoder rejected this track during AMediaCodec_configure.
 /// A transient resource shortage can also cause this error.
 #[repr(C)]
@@ -54,12 +81,14 @@ pub enum DecoderErrorKind {
     Ahb,
     Vulkan,
     Read,
+    ThumbnailTimeout,
 }
 
 impl DecoderErrorKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Init => "Decoder failed",
+            Self::Init => "Decoder initialization failed",
+            Self::ThumbnailTimeout => "Thumbnail timed out",
             Self::Unsupported => "Unsupported video format",
             Self::Resources => "Insufficient decoder resources",
             Self::Busy => "Decoder busy",

@@ -1,0 +1,20 @@
+{
+  "platform": "CS64 Windows Release",
+  "source_entries": 74,
+  "samples": 16,
+  "selection": "first records in digest order",
+  "payload_bytes": 69625600,
+  "verified_pixel_and_metadata_round_trips": 96,
+  "read_mode": "immediate warm file read after synced write",
+  "default": "raw",
+  "raw": [
+    {"bytes": 69626880, "encode_us": 49973, "write_us": 86683, "read_us": 41712, "decode_us": 57389},
+    {"bytes": 69626880, "encode_us": 52166, "write_us": 88118, "read_us": 36769, "decode_us": 52770},
+    {"bytes": 69626880, "encode_us": 49607, "write_us": 86173, "read_us": 39926, "decode_us": 55460}
+  ],
+  "zstd_level_1": [
+    {"bytes": 24160355, "encode_us": 226582, "write_us": 55995, "read_us": 12596, "decode_us": 115670},
+    {"bytes": 24160355, "encode_us": 225004, "write_us": 53965, "read_us": 13050, "decode_us": 120959},
+    {"bytes": 24160355, "encode_us": 223370, "write_us": 54859, "read_us": 12790, "decode_us": 126592}
+  ]
+}

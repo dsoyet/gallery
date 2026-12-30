@@ -94,3 +94,68 @@ On CS64, `task check:xr` passed ARM64 Release and Clippy. To repeat the measurem
 The instrumented Look test used existing Movies files, the physical Quest lock and Operator. In matching navigation sequences, planning to 15 ready tiles fell from 15,179.688 to 2,945.035 ms. Thumbnail decoder contention P95 fell from 2,534.225 to 4.186 ms. Post-submit GPU wait P95 was 0.642 and 0.580 ms. The single-window baseline peaked at 43,110,400 bytes, below its old limit. No pressure evictions were observed. The new sequence opened more thumbnail decoders (71 versus 58) and inserted more samples (92 versus 59) in less time. These counts do not establish that the old cache size caused the delay.
 
 All ten 4K and ten 8K playback attempts in the candidate reached the clicked PTS. Controller hit to the first submitted real stereo video P95 was under 0.64 s and 0.47 s respectively. Decoded previews, exact convergence, audio clock progress and cancellation are reported separately in [Look acceptance](https://github.com/dsoyet/look/blob/main/ACCEPTANCE.md). The measurements use runtime submission and do not measure display scanout. No GPU fault was injected. Windows Release, format, Clippy, 18 tests and the Android ARM64 shared backend checks passed on CS64.
+
+## M30 · Windows shared thumbnails
+
+The instrumented Release builds on CS64 used an RTX 4080 Laptop GPU and a
+2560×1600 Fifo surface. The two 2×2 pages linked to four existing 4K and
+four existing 8K videos. Each contributed ten samples. Tests used temporary
+`XDG_CACHE_HOME` directories and left the Windows file cache intact.
+Each row represents one short run. First-page times start at Rust entry and
+end at application present. The one-second drag measurements use consecutive
+application presents. They exclude compositor and panel latency.
+
+| Gallery run | Full first page, ms | Drag intervals, P50 / P95 / P99 ms | Decoded samples | Disk hits |
+|---|---:|---:|---:|---:|
+| Before | 644.60 | 4.155 / 4.554 / 6.043 | — | — |
+| A · Cold | 503.14 | 4.175 / 4.400 / 4.573 | 80 | 0 |
+| B · Restart | 453.38 | 4.168 / 4.312 / 4.436 | 0 | 80 |
+| E · After Look | 491.38 | 4.169 / 4.480 / 4.918 | 0 | 80 |
+| F · Concurrent cold launch with Look | 862.15 | 4.156 / 4.654 / 6.662 | 12 | 68 |
+
+Gallery A issued 32 sparse extraction batches and wrote 345,862,400 bytes
+including headers. The restart reused eight covers and 72 animation samples.
+All 80 PTS values agreed in both directions. The in-process return and drag
+needed no new texture uploads or extractions. During the concurrent launch
+Look generated 68 samples and read 12, for 80 generated across the two
+processes. Each reached 345,856,000 resident texture bytes. The local DXGI
+budget was 11,772,362,752 bytes. The 2 GiB and 32 GiB soft budgets saw no
+pressure or growth in this sequence. One damaged entry triggered one new
+decode. Restart after forcibly ending the temporary benchmark reused two
+completed entries, generated 78 and restored all sampled timestamps.
+
+From Gallery preview to first submitted video frame, 3840×2160 AVC ran in
+205.356 ms and 8192×4096 HEVC Main10 in 113.681 ms. The two 120-frame
+runs submitted 57.274 and 59.312 fps respectively at a source rate of
+59.94 fps. Both used D3D12VA and WinMM, sampled NV12 or P010 directly,
+reported zero PTS error, drops, playback uploads and intermediate GPU copy
+bytes, and returned the surface to preview. These runs cover startup and a
+short playback window. They do not establish sustained frame rate.
+
+To reproduce with instrumented binaries, use
+[`windows_cache.py` in Look](https://github.com/dsoyet/look/blob/main/windows_cache.py).
+Supply the two executable paths, FFprobe, local source directories and the
+JSON destination. The script creates temporary links and never copies media.
+
+## Look M30 · Shared budget and storage checks
+
+The Windows library passed Clippy with the thumbnails feature. Three `schedule::budget` tests passed with injected readings for growth, GPU and playback reserves, pressure, delayed recovery, queued disk writes and existing stores larger than the starting target. These tests used no device memory or storage pressure. `task check:xr` passed Clippy and the Android ARM64 shared library Release build.
+
+A separate two-process Windows check used an isolated temporary directory. A competing generation lock returned WouldBlock while a reader could still open the committed entry. Duplicate writes preserved the first record. A stale eviction candidate was skipped after a hit. A scan removed the abandoned partial record, a corrupt exact hit fell back to the smallest compatible larger record, and clearing the store preserved an unrelated file. The check used test bytes and exercised the file protocol independently of video decoding.
+
+## M30 persistent thumbnail format
+
+The CS64 Windows Release comparison used 16 existing records selected by digest order from 74 generated test thumbnails. Three paired rounds alternated encoding order. Every round restored identical RGBA8 bytes, PTS and rendering metadata. File writes include creation, sync and close. Reads immediately followed each write and benefited from the OS cache. Encoding and decoding include checksums. These timings exclude lock acquisition, atomic rename, decoder startup, GPU upload and presentation.
+
+| Encoding | Stored bytes | Median encode and write | Median read and decode |
+|---|---:|---:|---:|
+| Raw RGBA8 | 69,626,880 | 136.656 ms | 95.386 ms |
+| Zstd level 1 | 24,160,355 | 278.969 ms | 134.009 ms |
+
+Zstd used 34.7% of the raw space. Raw remains the default for its lower restore time and writer cost on this sample. See the [three individual trials](evidence/m30-format.json). The test only wrote temporary records under the test project. The source cache was read-only. Independent tests covered compatible larger hits, file and policy changes, a damaged PTS, abandoned writes, duplicate publication, playback preemption, injected storage pressure and isolated clearing.
+
+## M30 mobile HEVC sampling
+
+On Xiaomi Pad 7S Pro (25053RP5CC), three Main and one Main10 HEVC 8192×4096@60 files produced real decoder output but exceeded the four-second thumbnail deadline while seeking. In one instance the decoder emitted 180 frames without reaching the requested midpoint. Reusing the segment-local sync sample path on mobile produced a cover, a distinct rotation, at least 60 playback draws and exact first-frame PTS for all four. The surface path remained direct Vulkan YCbCr sampling.
+
+For one Main10 clip MediaExtractor returned 113630183 µs for a previous-sync lookup at 116583133 µs. A lookup one microsecond later returned exactly 116583133 µs. An inclusive first local Surface lookup with fallback reduced tap to first recorded frame from 6209.023 to 381.779 ms on this clip, with zero PTS error. These are short device checks, not a sustained frame-rate guarantee. See [Look acceptance](https://github.com/dsoyet/look/blob/main/ACCEPTANCE.md).

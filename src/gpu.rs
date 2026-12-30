@@ -17,6 +17,7 @@ pub struct Gpu {
     pub window: Arc<Window>,
     pub device: Device,
     pub queue: Queue,
+    pub memory: gallery::schedule::budget::Monitor,
     config: SurfaceConfiguration,
     renderer: Renderer,
 }
@@ -73,7 +74,9 @@ impl Gpu {
         surface.configure(&device, &config);
         unsafe { composition.Commit()? };
         let renderer = Renderer::new(&device, &queue, config.format);
+        let memory = gallery::schedule::budget::Monitor::new(&device);
         Ok(Self {
+            memory,
             surface: Arc::new(surface),
             composition,
             _target: target,

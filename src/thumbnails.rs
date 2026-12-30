@@ -1,10 +1,21 @@
+#[path = "readback.rs"]
+mod readback;
+pub use readback::{drain_readbacks, persist_texture, staging_bytes};
+#[cfg(windows)]
+#[path = "windows_cache.rs"]
+mod windows_cache;
+#[cfg(windows)]
+pub(crate) use windows_cache::playing;
+#[cfg(windows)]
+pub use windows_cache::{Image, Save, clear_cache, finish_cache, image};
+
 #[cfg(windows)]
 use std::ffi::{CString, c_char};
 use wgpu::*;
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
-pub struct Picture {
+pub struct Decoded {
     pixels: *mut u8,
     width: u32,
     height: u32,
@@ -22,7 +33,21 @@ pub struct Picture {
 }
 // The FFmpeg allocation has a single owner and no references back into the decoder.
 #[cfg(windows)]
-unsafe impl Send for Picture {}
+unsafe impl Send for Decoded {}
+#[cfg(windows)]
+pub struct Picture {
+    frame: Decoded,
+    restored: Option<Vec<u8>>,
+    save: std::cell::Cell<Option<Save>>,
+    pub video: bool,
+}
+#[cfg(windows)]
+impl std::ops::Deref for Picture {
+    type Target = Decoded;
+    fn deref(&self) -> &Decoded {
+        &self.frame
+    }
+}
 #[cfg(windows)]
 impl Picture {
     fn stride(&self) -> u32 {
@@ -32,13 +57,16 @@ impl Picture {
         u64::from(self.stride()) * u64::from(self.height)
     }
     fn bytes(&self) -> &[u8] {
+        if let Some(pixels) = &self.restored {
+            return pixels;
+        }
         unsafe {
             std::slice::from_raw_parts(self.pixels, self.stride() as usize * self.height as usize)
         }
     }
 }
 #[cfg(windows)]
-impl Drop for Picture {
+impl Drop for Decoded {
     fn drop(&mut self) {
         unsafe { release_pixels(self.pixels) }
     }
@@ -74,7 +102,7 @@ unsafe extern "C" {
         frames: i32,
         width: u32,
         height: u32,
-        out: *mut Picture,
+        out: *mut Decoded,
         cancel: *const AtomicBool,
     ) -> i32;
     fn release_pixels(p: *mut u8);
@@ -100,27 +128,65 @@ pub fn sample(
         return vec![];
     }
     let count = crate::schedule::batch_len(start, frames);
-    let mut pics: [Picture; crate::schedule::BATCH] = Default::default();
     let Ok(name) = CString::new(format!("file:{}", path.display())) else {
         return vec![];
     };
-    unsafe {
-        extract(
-            name.as_ptr(),
-            start as _,
-            count as _,
-            frames as _,
-            w,
-            h,
-            pics.as_mut_ptr(),
-            cancel.map_or(std::ptr::null(), std::ptr::from_ref),
-        )
-    };
-    pics.into_iter()
-        .take(count)
-        .map(|p| (!p.pixels.is_null()).then_some(p))
-        .collect()
+    // Keep sparse extraction batched, but never decode through a valid restored slot.
+    let mut slots = Vec::with_capacity(count);
+    for slot in start..start + count {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return vec![];
+        }
+        slots.push(windows_cache::lookup(path, slot, frames, [w, h], true));
+    }
+    let mut pictures = Vec::with_capacity(count);
+    let mut slots = slots.into_iter().peekable();
+    while let Some(slot) = slots.next() {
+        let mut saves = match slot {
+            Image::Hit(p) => {
+                pictures.push(Some(p));
+                continue;
+            }
+            Image::Miss(save) => vec![save],
+        };
+        while let Some(Image::Miss(save)) = slots.next_if(|s| matches!(s, Image::Miss(_))) {
+            saves.push(save);
+        }
+        let mut out: [Decoded; crate::schedule::BATCH] = Default::default();
+        let decoded = unsafe {
+            extract(
+                name.as_ptr(),
+                (start + pictures.len()) as _,
+                saves.len() as _,
+                frames as _,
+                w,
+                h,
+                out.as_mut_ptr(),
+                cancel.map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        };
+        #[cfg(feature = "bench")]
+        eprintln!("l2 extract=1 decoded={decoded}");
+        let _ = decoded;
+        for (frame, save) in out.into_iter().zip(saves) {
+            pictures.push((!frame.pixels.is_null()).then(|| Picture::decoded(frame, save)));
+        }
+    }
+    pictures
 }
+#[cfg(target_os = "android")]
+pub(crate) fn texture_bytes(texture: &Texture) -> u64 {
+    use wgpu::hal::{api::Vulkan, vulkan::TextureMemory};
+    // Borrow the HAL suballocation only while its texture guard is live.
+    if let Some(raw) = unsafe { texture.as_hal::<Vulkan>() }
+        && let TextureMemory::Allocation(allocation) = unsafe { raw.memory() }
+    {
+        return allocation.size();
+    }
+    // Dedicated or imported thumbnail without a wgpu allocation record.
+    4 * u64::from(texture.width()) * u64::from(texture.height())
+}
+
 pub struct Tile {
     /// Share the existing thumbnail allocation with the native XR grid.
     #[cfg(target_os = "android")]
@@ -248,12 +314,17 @@ impl Renderer {
             mirror: false,
             angle: 0.,
             aspect: viewport[0] as f32 / viewport[1] as f32,
+            #[cfg(target_os = "android")]
+            bytes: texture_bytes(view.texture()),
+            #[cfg(not(target_os = "android"))]
             bytes: 4 * viewport[0] as u64 * viewport[1] as u64,
         }
     }
     #[cfg(windows)]
     pub fn upload(&mut self, p: &Picture) -> Tile {
-        assert!(!p.pixels.is_null());
+        #[cfg(feature = "bench")]
+        let at = std::time::Instant::now();
+        let project = p.eye != 0 && p.restored.is_none();
         let size = Extent3d {
             width: p.width,
             height: p.height,
@@ -265,10 +336,10 @@ impl Renderer {
             TextureFormat::Rgba8Unorm
         };
         // Queue writes are ordered after the previous projection submission.
-        let texture = self
-            .eye_source
-            .take()
-            .filter(|t| p.eye != 0 && t.size() == size && t.format() == format)
+        let texture = project
+            .then(|| self.eye_source.take())
+            .flatten()
+            .filter(|t| t.size() == size && t.format() == format)
             .unwrap_or_else(|| {
                 self.device.create_texture(&TextureDescriptor {
                     label: None,
@@ -310,7 +381,7 @@ impl Renderer {
             })
         };
         let mut group = bind(&view);
-        if p.eye != 0 {
+        if project {
             let [width, height] = p.target;
             let target = self
                 .device
@@ -326,7 +397,9 @@ impl Renderer {
                     dimension: TextureDimension::D2,
                     texture_binding_view_dimension: None,
                     format: self.format,
-                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+                    usage: TextureUsages::TEXTURE_BINDING
+                        | TextureUsages::RENDER_ATTACHMENT
+                        | TextureUsages::COPY_SRC,
                     view_formats: &[],
                 })
                 .create_view(&Default::default());
@@ -403,6 +476,9 @@ impl Renderer {
                 read
             });
             self.queue.submit([encoder.finish()]);
+            if let Some(save) = p.save.take() {
+                save.texture(self, p.metadata(), &target);
+            }
             #[cfg(feature = "bench")]
             if let Some(read) = readback {
                 let data = read.clone();
@@ -420,6 +496,16 @@ impl Renderer {
             }
             group = bind(&target);
             self.eye_source = Some(texture);
+        }
+        #[cfg(feature = "bench")]
+        if p.restored.is_some() {
+            eprintln!(
+                "l2 upload_us={} bytes={} pts={} eye={}",
+                at.elapsed().as_micros(),
+                p.upload_bytes(),
+                p.pts,
+                p.eye
+            );
         }
         #[cfg(feature = "bench")]
         eprintln!(
@@ -507,4 +593,30 @@ fn cancelled_batch_never_opens_input() {
         )
         .is_empty()
     );
+}
+
+/// Keep charged resident views alive until all submitted draws have finished.
+/// The callback only hands off ownership. The worker destroys the bindings.
+pub fn retire(
+    queue: &Queue,
+    tiles: Vec<Tile>,
+    retiring: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::sync::{Arc, OnceLock, atomic::AtomicU64, mpsc};
+    type Retired = (Vec<Tile>, Arc<AtomicU64>);
+    static REAPER: OnceLock<mpsc::Sender<Retired>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Retired>();
+        std::thread::spawn(move || {
+            for (tiles, counter) in rx {
+                let bytes = tiles.iter().map(|t| t.bytes).sum::<u64>();
+                drop(tiles);
+                counter.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        tx
+    });
+    queue.on_submitted_work_done(move || {
+        let _ = tx.send((tiles, retiring));
+    });
 }

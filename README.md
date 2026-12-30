@@ -118,10 +118,35 @@ Windows overlaps extraction with device startup. It packs cropped limited-range
 8-bit 4:2:0 eye planes into an R8 texture when possible. Other formats use
 FFmpeg color conversion. The projection pass writes the physical cell directly
 for unrotated VR. Ordinary covers keep enough pixels for the rotated crop.
-The cache schedules only current and upcoming batches when the estimated
-working set exceeds 512 MiB. Preview upgrades reuse the sampling slot and
-must match its decoded PTS. Benchmark builds report texture extents, input
-bytes and asynchronous GPU projection timestamps when supported.
+Preview upgrades reuse the sampling slot and must match its decoded PTS.
+Benchmark builds report texture extents, input bytes and asynchronous GPU
+projection timestamps when supported.
+
+### Windows thumbnail cache
+
+Gallery and Look keep separate GPU caches. Each starts with a 2 GiB soft
+budget and samples the actual DX12 adapter's local and nonlocal DXGI
+segments on a worker. System memory, queued uploads and resources awaiting
+GPU completion count toward pressure. When headroom permits, thumbnails
+survive page changes. Under pressure, the current page and imminent
+rotation take precedence over distant animation samples.
+
+Both programs share the persistent cache under
+`$env:XDG_CACHE_HOME\gallery\thumbnails`, falling back to
+`$env:LOCALAPPDATA\gallery\thumbnails`. The initial 32 GiB soft budget
+reserves no disk space. The writer adjusts it with available space.
+Thumbnails may reveal the contents of media you opened. Run
+`gallery.exe --clear-thumbnail-cache` or `look.exe --clear-thumbnail-cache`
+to clear the shared thumbnail files. Close both viewers first to prevent
+new thumbnail writes during cleanup. Original media stays untouched.
+
+Versioned file identity, sampling policy, dimensions and rendering settings
+control reuse. Each saved sample retains the actual video timestamp,
+audio origin, eye order and rotation. An adequately sized compatible entry
+can serve a smaller cell. Ordinary video samples use the existing scaled
+RGBA output. For VR180 the renderer reads back only the finished projection.
+Restoring it skips FFmpeg and the projection shader. D3D12VA playback
+continues to sample the decoder's textures directly.
 
 For a repeatable resolution check on an NVENC host, run
 `task fixture:detail` and open `target/detail`. The 8192×4096 HEVC frame
@@ -138,7 +163,9 @@ detail from aliasing. Use the actual tile boundaries on each device.
 
 Choose a directory with at least 18 videos. The release benchmark runs
 both grid sizes in static and animated modes. Each run starts a new process
-with an empty thumbnail cache. Windows file caching is left intact.
+with an empty GPU cache. Set `XDG_CACHE_HOME` to an empty temporary
+directory for a cold disk cache. Reuse it for a warm restart. Windows file
+caching is left intact.
 `loader_ms` estimates launch to Rust entry. Add it to `first_ms` and
 `page_ms` for launch-to-present times. These measure CPU submission through
 present, excluding compositor and panel latency. Failed slots count as
@@ -430,6 +457,8 @@ Enable `thumbnails` without `app`. Run `thumbnails::sample` on bounded workers u
 `schedule::plan` batch indices and an optional AtomicBool cancellation flag. Drop stale results before `Renderer::upload`.
 Use one Renderer per host device and call draw once per submission. Pass the
 displayed Tile's pts and optional audio origin (MIN means absent) to Start::Frame.
+On Windows, call `thumbnails::finish_cache()` after the event loop exits
+to drain queued readbacks and writes. Keep this call off the render path.
 
 ## Android Grid integration (Look M4)
 
@@ -535,3 +564,29 @@ Use `schedule::plan` and `Priority::order` for bounded page planning. Visible co
 For Android, `sample_range` can combine two adjacent low-priority batches in one decoder session. `Sampler::with_segment_sync` lets Quest select the preceding sync sample only within the requested time slice. Retain the output PTS. Keep the queue pumping, cancel samplers on a click and use `Video::open_stream` with `with_xr_queue`. Move the opener onto a JVM-attached worker. Use `run_local` for a file or `run` for a random-access source. Both use bounded compressed packet queues. A local file is opened once for both extractors.
 
 A first real sync image can precede exact convergence. The seek worker primes audio for the final PTS. The worker keeps exclusive decoder ownership until the host releases the session. A timed-out submitted thumbnail keeps its decoder, target and image alive until the queue callback. The `xr-startup-test` feature adds phase logs only to diagnostic builds.
+
+## Shared cache budgets (Look M30)
+
+Use one `schedule::budget::Budget` per GPU cache and a separate one for the disk store. The initial targets are soft and allocate no storage.
+
+| Platform | GPU cache | Disk store |
+| --- | ---: | ---: |
+| Windows | 2 GiB per process | 32 GiB shared by Look and Gallery |
+| Android phone or tablet | 2 GiB | 16 GiB |
+| Quest | 512 MiB across windows | 8 GiB |
+
+`Budget::update` returns the total texture allowance. Count each allocation once across resident, in-flight and retiring resources. Subtract the last two amounts before selecting resident entries to evict. Reserve space for playback, decoder buffers and composition. `Budget::disk` accounts for queued bytes and a filesystem reserve. Both policies use current headroom to grow on demand. A pressure signal delays recovery for five seconds, then the target can rise in steps once per second.
+
+On Windows, `Monitor::new` starts an off-thread survey of the rendering device's adapter LUID. `latest` returns the local and nonlocal DXGI segments and available physical RAM. A failed local query suppresses expansion. On Android, `android::memory_budget` reports the largest local Vulkan heap when the extension is enabled. `Sampler::decoder_bytes` covers imported hardware buffers across sessions. MediaCodec's private reference pool requires a separate reserve. `inflight_bytes` includes GPU targets and pictures awaiting cache insertion. An imported image returns to the decoder as soon as the thumbnail submission completes.
+
+Use `sample_range` and `sample_stream_range` for missing slots only. `restore_rgba` stages a final-size thumbnail with the stored PTS on the existing queue. The next host submission makes it available to the renderer. The persistence path can read only the processed thumbnail target. Playback continues to sample hardware-decoded images directly.
+
+## Persistent thumbnails (Look M30)
+
+With the `thumbnails` feature, `disk::Cache` stores final RGBA8 thumbnails with their original PTS and render metadata. Windows hosts share `$XDG_CACHE_HOME/gallery/thumbnails`, falling back to `%LOCALAPPDATA%/gallery/thumbnails`. Use `Cache::windows()` and `Key::windows` on workers. Android hosts pass an app-private directory excluded from backup to `Cache::new`. Initial disk budgets are 32 GiB on Windows, 16 GiB on mobile and 8 GiB on Quest. The writer accounts for queued bytes and volume headroom, adjusts the target under pressure and evicts old entries first.
+
+On an L1 miss, call `load` before opening a decoder. For shared generation, obtain a `claim`, recheck `load`, then transfer the claim to `store_claimed`. Use one key per sample with reliable file version data and a stable, credential-free source identity. Include projection, eye and color rules in the policy tag. Compatible larger hits report the actual buffer size in `Sample::extent`. Each shard coordinates readers, atomic publication and abandoned write cleanup. Keep `flush`, `clear` and diagnostics on workers or at shutdown.
+
+Raw RGBA8 is the default. In the [Windows comparison](evidence/m30-format.json) it restored the same 16 thumbnails in 95.39 ms versus 134.01 ms for lossless Zstd level 1. Use `Cache::with_encoding` for the compressed option. Both encodings share the same reader and checksum. `Cache::compare` runs three paired trials on up to four existing records and returns aggregate timings.
+
+On Android, use `Sampler::with_segment_sync` for animated thumbnails to avoid unnecessary long-GOP preroll while staying inside each sample interval. The local Surface path accounts for microsecond rounding when starting from an exact sync PTS. `DecoderErrorKind::ThumbnailTimeout` identifies an expired thumbnail request separately from a codec initialization failure.

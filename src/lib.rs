@@ -2,6 +2,8 @@
 #[cfg(all(target_os = "android", feature = "android"))]
 pub mod android;
 pub mod captions;
+#[cfg(feature = "thumbnails")]
+pub mod disk;
 #[cfg(any(test, all(target_os = "android", feature = "android")))]
 #[path = "android/seek.rs"]
 mod quest_seek;
@@ -662,6 +664,8 @@ impl Player {
         };
         std::thread::Builder::new()
             .spawn(move || {
+                #[cfg(feature = "thumbnails")]
+                thumbnails::playing(true);
                 let mut error = 0;
                 let ring = match option("PLAY_RING") {
                     1 => 1,
@@ -713,6 +717,8 @@ impl Player {
                     v.finished = Some(state);
                     state
                 };
+                #[cfg(feature = "thumbnails")]
+                thumbnails::playing(false);
                 done(state);
             })
             .map_err(|_| "Could not start playback thread")?;

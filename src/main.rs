@@ -7,6 +7,7 @@ use gpu::{Gpu, Tile};
 use media::{Event, Key, Picture};
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -37,6 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.next()
             .ok_or("Usage: gallery DIRECTORY [--grid 2x2|3x3] [--animated] [--interval seconds]")?,
     );
+    if dir == std::path::Path::new("--clear-thumbnail-cache") && args.len() == 0 {
+        return Ok(gallery::thumbnails::clear_cache()?);
+    }
     if dir.to_string_lossy().replace('/', "\\").starts_with("\\\\") {
         return Err("Expected local directory".into());
     }
@@ -82,6 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx: None,
         busy: HashSet::new(),
         cache: HashMap::new(),
+        budget: schedule::budget::Budget::new(2 << 30),
+        retiring: Arc::default(),
         failed: HashSet::new(),
         tick: 0,
         interval,
@@ -91,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock,
     };
     events.run_app(&mut app)?;
+    gallery::thumbnails::finish_cache();
     if app.count == 0 || app.gpu.is_none() {
         std::process::exit(1)
     }
@@ -118,6 +125,8 @@ struct App {
     tx: Option<mpsc::Sender<media::Job>>,
     busy: HashSet<Key>,
     cache: HashMap<Key, Tile>,
+    budget: schedule::budget::Budget,
+    retiring: Arc<AtomicU64>,
     failed: HashSet<Key>,
     tick: usize,
     interval: Duration,
@@ -166,6 +175,79 @@ fn option(name: &str) -> i32 {
     }
 }
 impl App {
+    fn trim(&mut self, priority: Priority) -> bool {
+        let Some(gpu) = &self.gpu else { return true };
+        let page = self.position.round() as usize;
+        let size = self.n * self.n;
+        let visible = page * size..(page + 1) * size;
+        let resident = self.cache.values().map(|t| t.bytes).sum::<u64>();
+        let retiring = self.retiring.load(Ordering::Relaxed);
+        let inflight = gallery::thumbnails::staging_bytes()
+            + self
+                .pending
+                .iter()
+                .filter_map(|(_, p)| p.as_ref())
+                .map(Picture::upload_bytes)
+                .sum::<u64>();
+        let memory = gpu.memory.latest();
+        // Leave room for swapchain buffers, the projection pass and D3D12VA.
+        let target = self.budget.update(
+            Instant::now(),
+            memory.pressure(resident, inflight, retiring, 768 << 20),
+        );
+        let limit = target.saturating_sub(retiring + inflight);
+        let mut removed = 0;
+        let mut retired = Vec::new();
+        if resident > limit {
+            let mut candidates: Vec<_> = self
+                .cache
+                .keys()
+                .copied()
+                .filter(|&key| priority.rank(&visible, key) > 2)
+                .collect();
+            candidates.sort_unstable_by_key(|&key| {
+                (priority.rank(&visible, key), (key.0 / size).abs_diff(page))
+            });
+            for (index, slot) in candidates.into_iter().rev() {
+                let first = schedule::batch_start(slot);
+                for f in first..first + schedule::batch_len(first, self.frames) {
+                    if let Some(tile) = self.cache.remove(&(index, f)) {
+                        removed += tile.bytes;
+                        retired.push(tile);
+                    }
+                }
+                if resident - removed <= limit || removed >= 32 << 20 {
+                    break;
+                }
+            }
+            if removed != 0 {
+                self.retire(retired);
+                gpu.window.request_redraw();
+            }
+        }
+        #[cfg(feature = "bench")]
+        {
+            let (local, used) = memory.local.unwrap_or_default();
+            let (nonlocal, shared) = memory.nonlocal.unwrap_or_default();
+            eprintln!(
+                "l1 resident={resident} inflight={inflight} retiring={retiring} evicted={removed} budget={target} local={local} used={used} nonlocal={nonlocal} shared={shared} available={} reason={}",
+                memory.available,
+                self.budget.reason()
+            );
+        }
+        let covers = self
+            .cache
+            .iter()
+            .filter(|((_, slot), _)| *slot == 0)
+            .map(|((i, _), t)| (t.bytes, visible.contains(i)));
+        resident > limit || schedule::pressure(covers, self.frames, limit)
+    }
+
+    fn retire(&self, tiles: Vec<Tile>) {
+        let counter = self.retiring.clone();
+        counter.fetch_add(tiles.iter().map(|t| t.bytes).sum(), Ordering::Relaxed);
+        gallery::thumbnails::retire(&self.gpu.as_ref().unwrap().queue, tiles, counter);
+    }
     fn space(&mut self) {
         if let Some(p) = &self.player {
             p.set_paused(p.state() != State::Paused);
@@ -215,25 +297,13 @@ impl App {
         if self.player.is_some() {
             return;
         }
-        let Some(tx) = &self.tx else { return };
         let size = self.n * self.n;
         let page = self.position.round() as usize;
-        self.cache
-            .retain(|&key, _| keep(key, size, page, self.preview_page));
+        let priority = Priority::new(self.tick, self.frames, self.backward);
+        let pressure = self.trim(priority);
+        let Some(tx) = &self.tx else { return };
         let Some(gpu) = &self.gpu else { return };
         let n = if self.preview.is_some() { 1 } else { self.n };
-        // Bound the dynamic working set on large displays. Keep first frames
-        // and the current and next batches, so eviction cannot starve rotation.
-        let priority = Priority::new(self.tick, self.frames, self.backward);
-        let covers = self
-            .cache
-            .iter()
-            .filter(|((_, slot), _)| *slot == 0)
-            .map(|((i, _), t)| (t.bytes, i / size == self.preview_page));
-        let pressure = schedule::pressure(covers, self.frames, 512 << 20);
-        if pressure {
-            self.cache.retain(|&(_, slot), _| priority.protected(slot));
-        }
         let mut jobs = plan(self.position, size, self.count, self.frames);
         priority.order(
             &mut jobs,
@@ -308,8 +378,10 @@ impl App {
         let size = self.n * self.n;
         let page = self.position.round() as usize;
         let mut uploads = 0;
+        let mut uploaded = 0;
+        let mut replaced = Vec::new();
         let had_results = !self.pending.is_empty();
-        while uploads < limit {
+        while uploads < limit && uploaded < 8 << 20 {
             let Some((k, result)) = self.pending.pop_front() else {
                 break;
             };
@@ -329,7 +401,12 @@ impl App {
                         self.failed.insert(k);
                         continue;
                     }
-                    self.cache.insert(k, g.upload(&p));
+                    #[cfg(feature = "bench")]
+                    eprintln!("tile index={} sample={} pts={}", k.0, k.1, p.pts);
+                    uploaded += p.upload_bytes();
+                    if let Some(old) = self.cache.insert(k, g.upload(&p)) {
+                        replaced.push(old);
+                    }
                     uploads += 1;
                     #[cfg(feature = "bench")]
                     self.clock.record(p.times, start.elapsed());
@@ -337,6 +414,9 @@ impl App {
             } else {
                 self.failed.insert(k);
             }
+        }
+        if !replaced.is_empty() {
+            self.retire(replaced);
         }
         if had_results {
             self.schedule();
