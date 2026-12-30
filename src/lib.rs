@@ -1,4 +1,6 @@
 //! Windows DX12 playback, Android shared-device playback and portable Grid rendering.
+#[cfg(all(target_os = "android", feature = "xr"))]
+pub mod android;
 #[cfg(feature = "thumbnails")]
 pub mod schedule;
 #[cfg(feature = "thumbnails")]

@@ -20,6 +20,7 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed=src/video.c");
+    println!("cargo:rerun-if-changed=src/ycbcr.h");
     cc::Build::new()
         .include(out)
         .file("src/video.c")

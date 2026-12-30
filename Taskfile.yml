@@ -129,3 +129,7 @@ tasks:
     deps: [install:android]
     cmds:
       - pwsh -NoProfile -File android/bench.ps1 {{.CLI_ARGS}}
+  check:xr:
+    cmds:
+      - cargo clippy --locked --lib --target aarch64-linux-android --no-default-features --features thumbnails,xr -- -D warnings
+      - cargo build --locked --release --lib --target aarch64-linux-android --no-default-features --features thumbnails,xr
