@@ -444,8 +444,8 @@ Rust ARM64 target installed to build the library and run Clippy. The independent
 `Video::open` takes a local path, `Start::At`, the host's wgpu 31.0.1 Vulkan
 device and per-eye extent. The device needs Android hardware buffer import,
 foreign queue family ownership transfers and sampler YCbCr conversion. Use the
-returned `Player` for pause, resume, stop and coalesced 60-second seeks to the
-closest sync sample. Call `Video::draw` every XR frame, including while paused,
+returned `Player` for pause, resume, stop and coalesced 60-second seeks. Decode from the
+preceding sync sample to the target PTS. Call `Video::draw` every XR frame, including while paused,
 with predicted display time in nanoseconds and both eye matrices. Pass
 `None` for the spatial screen, `Some(false)` for left-first VR180 SBS and
 `Some(true)` for right-first. The host selects the layout. Forward the terminal
@@ -470,3 +470,21 @@ frames if timestamps are unavailable. Missing, failed or drained audio uses
 XR time deltas. Seek discards old PCM and restarts at the actual video PTS.
 The last image remains until audio drains. The AV log compares image PTS
 with the output position at draw time. It does not measure acoustic latency.
+
+With both `xr` and `thumbnails`, create one `android::thumbnail::Sampler` on
+the session device and queue. Call `sample` from a cancellable worker for the
+cover, then batches of at most three. Retain the returned texture views and
+microsecond PTS. The XR thread must pump `submit` even while the Grid is idle.
+Cancel all outstanding work before opening a player. The sampler withdraws
+unsubmitted work or waits for its GPU submission before returning the single
+decoder slot. Drop the player and call `close` before session teardown.
+Sampling opens no audio track. Its only video render target is the cache tile.
+
+AVC, HEVC and AV1 use the same importer. The image crop and allocation
+dimensions define UVs. Recognized track or decoder color aspects select the
+matrix and range, with Vulkan suggestions for unspecified values. Both
+8-bit NV12 and 10-bit TP10 remain in their original external storage until
+sampling. The destination is sRGB. HDR display and tone mapping are outside
+this interface. For short diagnostics only, the Android log tag GalleryXR
+at D or V enables per-frame dequeue and stereo draw times on the next open.
+Restore the previous level afterwards.

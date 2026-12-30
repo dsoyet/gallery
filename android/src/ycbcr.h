@@ -122,11 +122,14 @@ static Slot *lookup(Video *v, AHardwareBuffer *buffer, uint64_t id) {
     CHECK(v->properties(d, buffer, &props));
     REQUIRE(fmt.externalFormat && props.memoryTypeBits &&
             (fmt.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
-    if (!v->pipeline) REQUIRE(setup(v, &fmt));
-    REQUIRE(fmt.externalFormat == v->format);
     AHardwareBuffer_Desc desc;
     AHardwareBuffer_describe(buffer, &desc);
     REQUIRE(desc.layers == 1 && (desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE));
+#ifdef VIDEO_CONFIGURE_BUFFER
+    VIDEO_CONFIGURE_BUFFER(v, &fmt, &desc, props.allocationSize);
+#endif
+    if (!v->pipeline) REQUIRE(setup(v, &fmt));
+    REQUIRE(fmt.externalFormat == v->format);
     if (v->next == 1)
         LOG("import width=%u height=%u layers=%u format=%x usage=%llx", desc.width, desc.height,
             desc.layers, desc.format, (unsigned long long)desc.usage);

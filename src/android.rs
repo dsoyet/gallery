@@ -1,4 +1,6 @@
 //! Quest playback in the host's OpenXR frame loop. No private device or queue.
+#[cfg(feature = "thumbnails")]
+pub mod thumbnail;
 
 use crate::{Controls, Player, Start, State, gallery_position};
 use anyhow::{Context, Result, ensure};
@@ -43,6 +45,8 @@ pub struct Video {
     device: Device,
     native: NonNull<c_void>,
     audio: *mut c_void,
+    #[cfg(feature = "thumbnails")]
+    _decoder: std::sync::MutexGuard<'static, ()>,
     controls: Controls,
     last_display: Option<i64>,
     clock: Option<i64>,
@@ -81,6 +85,8 @@ impl Video {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len().try_into()?;
         let mut duration = 0;
+        #[cfg(feature = "thumbnails")]
+        let decoder = thumbnail::lock_decoder();
         let native = NonNull::new(unsafe {
             xr_video_open(
                 raw,
@@ -106,6 +112,8 @@ impl Video {
                 device: device.clone(),
                 native,
                 audio: unsafe { xr_audio_open(file.as_raw_fd(), bytes) },
+                #[cfg(feature = "thumbnails")]
+                _decoder: decoder,
                 controls,
                 last_display: None,
                 clock: None,

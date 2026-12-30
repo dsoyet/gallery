@@ -1,11 +1,14 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <math.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/system_properties.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "GalleryXR", __VA_ARGS__)
@@ -63,16 +66,19 @@ typedef struct {
     Slot slots[MAX_IMAGES];
     unsigned next;
     uint64_t format;
+    VkSamplerYcbcrModelConversion model;
+    VkSamplerYcbcrRange range;
+    VkChromaLocation chroma_x, chroma_y;
+    int32_t standard, color_range;
 
     AMediaExtractor *extractor;
     AMediaCodec *codec;
     AImageReader *reader;
     AImage *current;
-    bool started, eos, waiting, drained, paused;
+    bool thumbnail, trace, started, queued, eos, waiting, drained, paused, format_changed;
     ssize_t output;
-    AMediaCodecBufferInfo pending;
-    int64_t pts;
-    unsigned frames;
+    int64_t pts, waiting_pts, output_pts, seek_floor, clock;
+    unsigned frames, decoded, dropped, preroll;
     Params params;
 } Video;
 
@@ -83,9 +89,6 @@ static void clear_slot(VkDevice d, Slot *slot) {
     memset(slot, 0, sizeof(*slot));
 }
 
-#define VIDEO_PUSH_BYTES sizeof(Params)
-#include "ycbcr.h"
-
 // The Rust owner waits for the last wgpu submission before replacing any
 // imported image, descriptor, or framebuffer. No Vulkan objects own the device.
 static void release_image(Video *v) {
@@ -94,38 +97,161 @@ static void release_image(Video *v) {
     v->current = NULL;
 }
 
-void xr_video_close(Video *v) {
+static void clear_pipeline(Video *v) {
     VkDevice d = v->device;
     for (int i = 0; i < 2; i++) {
-        vkDestroyFramebuffer(d, v->framebuffer[i], NULL);
         vkDestroyShaderModule(d, v->shaders[i], NULL);
+        v->shaders[i] = VK_NULL_HANDLE;
     }
     vkDestroyPipeline(d, v->pipeline, NULL);
     vkDestroyPipelineLayout(d, v->pl, NULL);
-    vkDestroyRenderPass(d, v->pass, NULL);
     vkDestroyDescriptorPool(d, v->descriptors, NULL);
     vkDestroyDescriptorSetLayout(d, v->layout, NULL);
-    release_image(v);
     vkDestroySampler(d, v->sampler, NULL);
     vkDestroySamplerYcbcrConversion(d, v->conversion, NULL);
+    v->pipeline = VK_NULL_HANDLE;
+    v->pl = VK_NULL_HANDLE;
+    v->descriptors = VK_NULL_HANDLE;
+    v->layout = VK_NULL_HANDLE;
+    v->sampler = VK_NULL_HANDLE;
+    v->conversion = VK_NULL_HANDLE;
+}
+
+// Known Android and Qualcomm gralloc formats. Private formats not identified
+// by the HAL must remain unknown; codec profile alone cannot prove precision.
+static unsigned buffer_bits(uint32_t format) {
+    switch (format) {
+    case AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420:
+    case 0x7fa30c06: // VENUS NV12 UBWC
+        return 8;
+    case AHARDWAREBUFFER_FORMAT_YCbCr_P010:
+    case 0x11f:      // QTI P010
+    case 0x124:      // QTI P010 UBWC
+    case 0x7fa30c09: // QTI TP10 UBWC
+        return 10;
+    default:
+        return 0;
+    }
+}
+
+static VkSamplerYcbcrModelConversion matrix_model(int32_t standard) {
+    // AOSP ColorUtils::wrapColorAspectsIntoColorStandard packs noncanonical
+    // primaries/matrix pairs starting at 64. ColorAspects defines seven of
+    // each through PrimariesBT2020 and MatrixBT2020Constant. In particular,
+    // default UHD primaries do not imply BT.2020 matrix coefficients.
+    enum { EXTENDED = 64, PRIMARIES = 7, MATRICES = 7 };
+    if (standard >= EXTENDED && standard < EXTENDED + PRIMARIES * MATRICES) {
+        switch ((standard - EXTENDED) / PRIMARIES) {
+        case 1: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+        case 3: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+        case 5: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
+        }
+    }
+    switch (standard) {
+    case 1:
+    case 3: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+    case 2:
+    case 4: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+    case 6: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
+    default: return VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM;
+    }
+}
+
+static void configure_buffer(Video *v, VkAndroidHardwareBufferFormatPropertiesANDROID *fmt,
+                             const AHardwareBuffer_Desc *desc, VkDeviceSize bytes) {
+    // MediaFormat color aspects describe the decoded pixels. Vulkan suggestions
+    // supply defaults for omitted fields and the driver's actual chroma siting.
+    if (buffer_bits(desc->format) ||
+        fmt->suggestedYcbcrModel != VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY) {
+        VkSamplerYcbcrModelConversion model = matrix_model(v->standard);
+        if (model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM) fmt->suggestedYcbcrModel = model;
+        if (v->color_range == 1) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+        if (v->color_range == 2) fmt->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+    }
+    if (!(fmt->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+        fmt->formatFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+    if (v->pipeline && (fmt->externalFormat != v->format ||
+                        fmt->suggestedYcbcrModel != v->model || fmt->suggestedYcbcrRange != v->range ||
+                        fmt->suggestedXChromaOffset != v->chroma_x ||
+                        fmt->suggestedYChromaOffset != v->chroma_y))
+        clear_pipeline(v);
+    if (v->pipeline) return;
+    v->model = fmt->suggestedYcbcrModel;
+    v->range = fmt->suggestedYcbcrRange;
+    v->chroma_x = fmt->suggestedXChromaOffset;
+    v->chroma_y = fmt->suggestedYChromaOffset;
+    LOG("%sbuffer format=0x%x bits=%u width=%u height=%u stride=%u bytes=%llu standard=%d range=%d",
+        v->thumbnail ? "thumb " : "", desc->format, buffer_bits(desc->format), desc->width,
+        desc->height, desc->stride, (unsigned long long)bytes, v->standard, v->color_range);
+}
+
+#define VIDEO_PUSH_BYTES sizeof(Params)
+#define VIDEO_CONFIGURE_BUFFER configure_buffer
+#include "ycbcr.h"
+
+void xr_video_close(Video *v) {
+    for (int i = 0; i < 2; i++) vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
+    release_image(v);
+    clear_pipeline(v);
+    vkDestroyRenderPass(v->device, v->pass, NULL);
     if (v->started) AMediaCodec_stop(v->codec);
     if (v->codec) AMediaCodec_delete(v->codec);
     if (v->reader) AImageReader_delete(v->reader);
     if (v->extractor) AMediaExtractor_delete(v->extractor);
-    LOG("close imported=%u rendered=%u", v->next, v->frames);
+    if (v->thumbnail)
+        LOG("thumb close decoded=%u rendered=%u", v->decoded, v->frames);
+    else
+        LOG("close imported=%u rendered=%u decoded=%u dropped=%u preroll=%u",
+            v->next, v->frames, v->decoded, v->dropped, v->preroll);
     free(v);
 }
 
-#define MEDIA(call) do { media_status_t m = (call); if (m != AMEDIA_OK) {     LOG("%s failed: %d", #call, m); goto fail; } } while (0)
+#define MEDIA(call)                         \
+    do {                                    \
+        media_status_t m = (call);          \
+        if (m != AMEDIA_OK) {               \
+            LOG("%s failed: %d", #call, m); \
+            goto fail;                      \
+        }                                   \
+    } while (0)
 
-Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
-                     int fd, int64_t bytes, int64_t *duration) {
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void trace_flag(void *cookie, const char *key, const char *value, uint32_t serial) {
+    (void)key;
+    (void)serial;
+    *(bool *)cookie = value[0] == 'D' || value[0] == 'V';
+}
+
+static void color_aspects(Video *v, AMediaFormat *format) {
+    int32_t value;
+    // Keep recognized track aspects when output flags are absent or unknown.
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_STANDARD, &value) &&
+        matrix_model(value) != VK_SAMPLER_YCBCR_MODEL_CONVERSION_MAX_ENUM)
+        v->standard = value;
+    if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_RANGE, &value) &&
+        (value == 1 || value == 2))
+        v->color_range = value;
+}
+
+static Video *video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
+                         int fd, int64_t bytes, int64_t *duration, bool thumbnail) {
     Video *v = calloc(1, sizeof(Video));
     if (!v) return NULL;
     v->device = device;
     v->family = family;
     v->size = (VkExtent2D){w, h};
+    v->thumbnail = thumbnail;
     v->output = -1;
+    if (!thumbnail) {
+        LOG("open mono_ns=%lld", (long long)mono_ns());
+        const prop_info *prop = __system_property_find("log.tag.GalleryXR");
+        if (prop) __system_property_read_callback(prop, trace_flag, &v->trace);
+    }
     AMediaFormat *format = NULL;
     v->properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(
         device, "vkGetAndroidHardwareBufferPropertiesANDROID");
@@ -145,6 +271,20 @@ Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
     VkRenderPassCreateInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
                                    .attachmentCount = 1, .pAttachments = &color,
                                    .subpassCount = 1, .pSubpasses = &sub};
+    // The host transitions a cache texture to COLOR_ATTACHMENT_OPTIMAL with
+    // a wgpu clear. Order the thumbnail pass after that write on the same queue.
+    VkSubpassDependency after_clear = {
+        .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+    if (thumbnail) {
+        color.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        pass.dependencyCount = 1;
+        pass.pDependencies = &after_clear;
+    }
     CHECK(vkCreateRenderPass(device, &pass, NULL, &v->pass));
     v->extractor = AMediaExtractor_new();
     REQUIRE(v->extractor);
@@ -166,16 +306,28 @@ Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &width) && width > 0);
     REQUIRE(AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &height) && height > 0);
     AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, duration);
+    color_aspects(v, format);
+    int32_t profile = -1, level = -1, rate = 0;
+    float fps = 0;
+    AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_PROFILE, &profile);
+    AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_LEVEL, &level);
+    if (!AMediaFormat_getFloat(format, AMEDIAFORMAT_KEY_FRAME_RATE, &fps) &&
+        AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, &rate))
+        fps = rate;
     v->codec = AMediaCodec_createDecoderByType(mime);
     REQUIRE(v->codec);
     char *name = NULL;
     MEDIA(AMediaCodec_getName(v->codec, &name));
     // Quest 3 hardware codecs only. Never accept Android software components.
-    bool hardware = !strncmp(name, "c2.qti.", 7) || !strncmp(name, "OMX.qcom.", 9);
-    LOG("MediaCodec=%s hardware=%d %s %dx%d duration_us=%lld", name, hardware, mime, width,
-        height, (long long)*duration);
+    bool hardware = (!strncmp(name, "c2.qti.", 7) || !strncmp(name, "OMX.qcom.", 9)) &&
+                    !strstr(name, ".sw.");
+    LOG("%sMediaCodec=%s hardware=%d %s %dx%d duration_us=%lld profile=%d level=%d fps=%.3f",
+        thumbnail ? "thumb " : "", name, hardware, mime, width, height, (long long)*duration,
+        profile, level, fps);
     AMediaCodec_releaseName(v->codec, name);
     REQUIRE(hardware);
+    // Let the hardware surface negotiate its native 8/10-bit storage. Forcing
+    // a byte-buffer color format can trigger a conversion in the decoder.
     MEDIA(AImageReader_newWithUsage(width, height, AIMAGE_FORMAT_PRIVATE,
                                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 3, &v->reader));
     ANativeWindow *window = NULL;
@@ -191,14 +343,28 @@ fail:
     return NULL;
 }
 
+Video *xr_video_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
+                     int fd, int64_t bytes, int64_t *duration) {
+    return video_open(device, family, w, h, fd, bytes, duration, false);
+}
+
+Video *xr_thumbnail_open(VkDevice device, uint32_t family, uint32_t w, uint32_t h,
+                         int fd, int64_t bytes, int64_t *duration) {
+    return video_open(device, family, w, h, fd, bytes, duration, true);
+}
+
 // Synchronous AImage acquisition waits on the producer fence. The previously
 // imported image remains valid while waiting, including on a paused seek.
-static int acquire(Video *v, int64_t *pts) {
+static int acquire(Video *v, int64_t *pts, bool discard) {
     AImage *image = NULL;
     media_status_t status = AImageReader_acquireNextImage(v->reader, &image);
     if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return 0;
     MEDIA(status);
     v->waiting = false;
+    if (discard) {
+        AImage_delete(image);
+        return 1;
+    }
     release_image(v);
     v->current = image;
     AHardwareBuffer *buffer;
@@ -227,8 +393,8 @@ static int acquire(Video *v, int64_t *pts) {
                                   .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                   .pImageInfo = &view};
     vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
-    *pts = v->pts = v->pending.presentationTimeUs;
-    if (v->next == 1 || v->next % 30 == 0)
+    *pts = v->pts = v->waiting_pts;
+    if (!v->thumbnail && (v->next == 1 || v->next % 30 == 0))
         LOG("AImage=%u pts_us=%lld fence=acquireNextImage crop=%d,%d %.0fx%.0f", v->next,
             (long long)v->pts, rect.left, rect.top, width, height);
     return 1;
@@ -240,25 +406,34 @@ fail:
 // release to the ImageReader so a seek can never consume an old generation.
 int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, int64_t *pts) {
     int64_t seek = *pending_seek;
-    if (v->waiting) {
-        int status = acquire(v, pts);
-        if (seek < 0 || status <= 0) return status;
-    }
-    if (seek >= 0) {
-        if (v->next || v->eos || v->output >= 0) MEDIA(AMediaCodec_flush(v->codec));
-        MEDIA(AMediaExtractor_seekTo(v->extractor, seek, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC));
-        LOG("seek request_us=%lld sync_us=%lld", (long long)seek,
-            (long long)AMediaExtractor_getSampleTime(v->extractor));
-        *pending_seek = -1;
-        v->output = -1;
-        v->eos = v->drained = false;
-    }
+    int fresh = 0;
+    v->clock = clock;
     if (v->paused != (bool)paused) {
         LOG("paused=%d position_us=%lld", paused, (long long)v->pts);
         v->paused = paused;
     }
+    if (v->waiting) {
+        if (seek < 0 && (paused || (clock >= 0 && v->waiting_pts > clock))) return 0;
+        int status = acquire(v, pts, seek >= 0);
+        if (status <= 0) return status;
+        if (seek < 0) {
+            if (clock < 0 || v->thumbnail) return 1;
+            fresh = 1;
+        }
+    }
+    if (seek >= 0) {
+        if (v->queued) MEDIA(AMediaCodec_flush(v->codec));
+        MEDIA(AMediaExtractor_seekTo(v->extractor, seek, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC));
+        if (!v->thumbnail)
+            LOG("seek request_us=%lld sync_us=%lld", (long long)seek,
+                (long long)AMediaExtractor_getSampleTime(v->extractor));
+        *pending_seek = -1;
+        v->seek_floor = seek;
+        v->output = -1;
+        v->queued = v->eos = v->drained = v->format_changed = false;
+    }
     if (paused) return 0;
-    if (v->drained) return 2;
+    if (v->drained && v->output < 0) return fresh ? 1 : 2;
     // Bounded non-blocking input for reference frames and codec startup.
     for (int n = 0; n < 4 && !v->eos; n++) {
         ssize_t index = AMediaCodec_dequeueInputBuffer(v->codec, 0);
@@ -273,27 +448,77 @@ int xr_video_step(Video *v, int64_t clock, int64_t *pending_seek, int paused, in
         REQUIRE(size >= 0 && (size_t)size <= capacity);
         MEDIA(AMediaCodec_queueInputBuffer(v->codec, index, 0, size, v->eos ? 0 : time,
                                            v->eos ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0));
+        v->queued = true;
         if (!v->eos) AMediaExtractor_advance(v->extractor);
     }
-    if (v->output < 0) {
-        v->output = AMediaCodec_dequeueOutputBuffer(v->codec, &v->pending, 0);
-        if (v->output == AMEDIACODEC_INFO_TRY_AGAIN_LATER ||
-            v->output == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
-            v->output == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) return 0;
-        REQUIRE(v->output >= 0);
+    // Keep the latest due frame and at most one future output. Drop an
+    // overdue frame only when a newer eligible frame actually exists.
+    ssize_t chosen = -1;
+    for (int n = 0; n < 8; n++) {
+        if (v->format_changed) {
+            if (chosen >= 0) break;
+            AMediaFormat *format = AMediaCodec_getOutputFormat(v->codec);
+            REQUIRE(format);
+            color_aspects(v, format);
+            if (!v->thumbnail) LOG("output %s", AMediaFormat_toString(format));
+            AMediaFormat_delete(format);
+            v->format_changed = false;
+        }
+        // Hold one pre-target output until a successor arrives. On a seek
+        // to duration - 1 the codec may deliver EOS as a separate empty
+        // buffer, in which case the held output is the last visible frame.
+        if (v->output < 0 || (!v->drained && v->output_pts < v->seek_floor)) {
+            if (v->drained) break;
+            AMediaCodecBufferInfo info;
+            ssize_t index = AMediaCodec_dequeueOutputBuffer(v->codec, &info, 0);
+            if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) break;
+            if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                v->format_changed = true;
+                continue;
+            }
+            if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
+            REQUIRE(index >= 0);
+            v->drained = info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
+            if (info.size <= 0 || (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)) {
+                MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, index, false));
+                continue;
+            }
+            v->decoded++;
+            if (v->trace)
+                LOG("decode pts_us=%lld mono_ns=%lld", (long long)info.presentationTimeUs,
+                    (long long)mono_ns());
+            if (v->output >= 0) {
+                MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, v->output, false));
+                v->preroll++;
+            }
+            v->output = index;
+            v->output_pts = info.presentationTimeUs;
+            if (v->output_pts < v->seek_floor && !v->drained) continue;
+        }
+        bool future = clock >= 0 && v->output_pts > clock;
+        if (chosen >= 0) {
+            if (future) break;
+            MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, chosen, false));
+            v->dropped++;
+        }
+        chosen = v->output;
+        v->output = -1;
+        v->waiting_pts = v->output_pts;
+        if (future || clock < 0 || v->thumbnail) break;
     }
-    if (clock >= 0 && v->pending.presentationTimeUs > clock) return 0;
-    v->drained = v->pending.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
-    v->waiting = v->pending.size > 0;
-    MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, v->output, v->waiting));
-    v->output = -1;
-    return v->waiting ? acquire(v, pts) : 0;
+    if (chosen < 0) return fresh;
+    // Release one frame ahead so an asynchronous ImageReader delivery
+    // need not halve playback cadence. Acquire only once its PTS is due.
+    MEDIA(AMediaCodec_releaseOutputBuffer(v->codec, chosen, true));
+    v->waiting = true;
+    if (fresh || (clock >= 0 && v->waiting_pts > clock)) return fresh;
+    return acquire(v, pts, false);
 fail:
     return -1;
 }
 
 int xr_video_targets(Video *v, const VkImageView *targets) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
         vkDestroyFramebuffer(v->device, v->framebuffer[i], NULL);
         v->framebuffer[i] = VK_NULL_HANDLE;
         VkFramebufferCreateInfo fb = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -305,6 +530,10 @@ int xr_video_targets(Video *v, const VkImageView *targets) {
     return 1;
 fail:
     return 0;
+}
+
+int xr_thumbnail_target(Video *v, VkImageView target) {
+    return v->thumbnail && xr_video_targets(v, &target);
 }
 
 void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int stereo,
@@ -321,7 +550,7 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (v->thumbnail ? 1 : 2); i++) {
         v->params.eye = stereo < 0 ? -1 : (i ^ stereo);
         memcpy(v->params.transform, matrices + 16 * i, sizeof(v->params.transform));
         VkClearValue black = {.color = {.float32 = {0, 0, 0, 1}}};
@@ -346,7 +575,35 @@ void xr_video_draw(Video *v, VkCommandBuffer cmd, const float *matrices, int ste
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
     v->frames++;
+    if (v->thumbnail) return;
+    if (v->trace)
+        LOG("draw pts_us=%lld predicted_ns=%lld mono_ns=%lld eye=%d clock_us=%lld",
+            (long long)v->pts, (long long)predicted_ns, (long long)mono_ns(),
+            stereo, (long long)v->clock);
     if (v->frames == 1 || v->frames % 60 == 0)
         LOG("wgpu Vulkan AHB -> XR x2 frame=%u PTS=%lld predicted_ns=%lld eye_order=%d,%d",
             v->frames, (long long)v->pts, (long long)predicted_ns, stereo, stereo < 0 ? -1 : 1 - stereo);
+}
+
+void xr_thumbnail_draw(Video *v, VkCommandBuffer cmd, int eye) {
+    if (!v->thumbnail) return;
+    float aspect = v->params.aspect;
+    if (eye == -2) eye = aspect > 1.8f && aspect < 2.2f ? 0 : -1;
+    float viewport = (float)v->size.width / v->size.height;
+    float matrix[16] = {0};
+    if (eye < 0) {
+        // Disable spatial-screen fitting and fill the cache texture with a
+        // centered crop, preserving the actual decoded aspect ratio.
+        v->params.aspect = 4.f / 3.f;
+        matrix[0] = fmaxf(1.f, aspect / viewport);
+        matrix[5] = fmaxf(1.f, viewport / aspect);
+        matrix[15] = 1.f;
+    } else {
+        // Match gallery.wgsl's default 16:9 VR180 projection and center crop.
+        matrix[5] = tanf(1.465f * .5f) * fminf(1.f, (16.f / 9.f) / viewport);
+        matrix[0] = matrix[5] * viewport;
+        matrix[10] = -1.f;
+    }
+    xr_video_draw(v, cmd, matrix, eye, 0);
+    v->params.aspect = aspect;
 }
