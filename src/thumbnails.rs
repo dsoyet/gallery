@@ -1,5 +1,7 @@
+#[cfg(windows)]
 use std::ffi::{CString, c_char};
 use wgpu::*;
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 pub struct Picture {
@@ -19,7 +21,9 @@ pub struct Picture {
     luma: [f32; 2],
 }
 // The FFmpeg allocation has a single owner and no references back into the decoder.
+#[cfg(windows)]
 unsafe impl Send for Picture {}
+#[cfg(windows)]
 impl Picture {
     fn stride(&self) -> u32 {
         self.width * if self.luma[0] > 0. { 1 } else { 4 }
@@ -33,12 +37,15 @@ impl Picture {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for Picture {
     fn drop(&mut self) {
         unsafe { release_pixels(self.pixels) }
     }
 }
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gallery_cancelled(flag: *const AtomicBool) -> i32 {
     // extract is synchronous, including the AVIO interrupt handler.
@@ -49,11 +56,13 @@ pub fn video_extension(ext: &str) -> bool {
     const VIDEO: &str = "mp4 m4v mov qt mkv webm avi divx flv f4v mpg mpeg mpeg2 mpe m2v m1v vob vro ts mts m2ts m2t trp wmv asf 3gp 3g2 3gpp ogv ogm ogg rm rmvb mxf dv h264 264 avc hevc h265 265 av1 ivf y4m nut nsv wtv dvr-ms mjpeg mjpg amv mod tod bink bik smk gxf mxg";
     VIDEO.split_ascii_whitespace().any(|e| e == ext)
 }
+#[cfg(windows)]
 /// Probe at most 8 KiB for a video container on a worker.
 pub fn video_header(path: &std::path::Path) -> bool {
     CString::new(format!("file:{}", path.display()))
         .is_ok_and(|name| unsafe { probe(name.as_ptr()) != 0 })
 }
+#[cfg(windows)]
 unsafe extern "C" {
     #[link_name = "video_header"]
     fn probe(path: *const c_char) -> i32;
@@ -71,6 +80,7 @@ unsafe extern "C" {
     fn release_pixels(p: *mut u8);
 }
 
+#[cfg(windows)]
 /// Decode a bounded batch on a caller-owned worker. Drop obsolete results between batches.
 pub fn sample(
     path: &std::path::Path,
@@ -153,10 +163,12 @@ fn physical_cells() {
 pub struct Renderer {
     device: Device,
     queue: Queue,
+    #[cfg(windows)]
     format: TextureFormat,
     pipeline: RenderPipeline,
     sampler: Sampler,
     vertices: Buffer,
+    #[cfg(windows)]
     eye_source: Option<Texture>,
 }
 impl Renderer {
@@ -201,10 +213,12 @@ impl Renderer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            #[cfg(windows)]
             format,
             pipeline,
             sampler,
             vertices,
+            #[cfg(windows)]
             eye_source: None,
         }
     }
@@ -236,6 +250,7 @@ impl Renderer {
             bytes: 4 * viewport[0] as u64 * viewport[1] as u64,
         }
     }
+    #[cfg(windows)]
     pub fn upload(&mut self, p: &Picture) -> Tile {
         assert!(!p.pixels.is_null());
         let size = Extent3d {
@@ -477,6 +492,7 @@ fn centered_cover() {
     assert!((u - 0.25).abs() < 1e-5 && (v - 1.).abs() < 1e-5);
 }
 
+#[cfg(windows)]
 #[test]
 fn cancelled_batch_never_opens_input() {
     let stop = AtomicBool::new(true);

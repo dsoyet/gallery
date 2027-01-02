@@ -430,3 +430,34 @@ Enable `thumbnails` without `app`. Run `thumbnails::sample` on bounded workers u
 `schedule::plan` batch indices and an optional AtomicBool cancellation flag. Drop stale results before `Renderer::upload`.
 Use one Renderer per host device and call draw once per submission. Pass the
 displayed Tile's pts and optional audio origin (MIN means absent) to Start::Frame.
+
+## Android Grid integration (Look M4)
+
+Use default-features = false and enable thumbnails for the wgpu 31.0.1 Vulkan tile renderer, scheduling, extension classification and player controls. The Android host supplies static textures and owns the GPU. FFmpeg batch extraction and D3D12VA playback stay on Windows.
+
+## Quest 3 playback library
+
+Enable `xr` for `android::Video`. Run `task check:xr` with the Android NDK and
+Rust ARM64 target installed to build the library and run Clippy. The independent
+`android/` app keeps its own build and shares the external-format Vulkan import code.
+
+`Video::open` takes a local path, `Start::At`, the host's wgpu 31.0.1 Vulkan
+device and per-eye extent. The device needs Android hardware buffer import,
+foreign queue family ownership transfers and sampler YCbCr conversion. Use the
+returned `Player` for pause, resume, stop and coalesced 60-second seeks to the
+closest sync sample. Call `Video::draw` every XR frame, including while paused,
+with predicted display time in nanoseconds and both eye matrices. Pass
+`None` for the spatial screen, `Some(false)` for left-first VR180 SBS and
+`Some(true)` for right-first. The host selects the layout. Forward the terminal
+`Video::state` once, then drop the video before destroying the eye views.
+
+Only Qualcomm MediaCodec decoders are accepted on Quest. The decoder writes
+PRIVATE AImageReader images. Synchronous acquisition waits for the producer's
+fence. The Vulkan pipeline samples each imported AHardwareBuffer using its
+reported external format, YCbCr conversion and visible crop. Both eyes render
+directly into the XR views. The release barrier returns ownership to FOREIGN.
+The host submits the supplied raw-only encoder on its wgpu queue. Video waits
+for that submission before changing descriptors, releasing the previous image
+or destroying framebuffers. See `GalleryXR` in logcat for the codec, import,
+PTS, controls and eye order. There is no Android audio output or pixel-copy
+fallback in this library.
